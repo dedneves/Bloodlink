@@ -73,10 +73,12 @@ namespace ULTRAKILL.Bloodlink.Combat
             }
         }
 
+        // Soap.OnCollisionEnter deals 999999 and an instakill stomp 99999.
+        private const float MaximumMultiplier = 1000000f;
         private static void Validate(DamageRequestData data)
         {
             if (data == null || data.RequestSequence == 0 || (data.EnemyId == 0 && data.StableKey == 0) || data.EnemyType < 0 || (data.HitterAttributes != null && data.HitterAttributes.Length > 32) ||
-                !Finite(data.Multiplier) || data.Multiplier < 0f || data.Multiplier > 100000f ||
+                !Finite(data.Multiplier) || data.Multiplier < 0f || data.Multiplier > MaximumMultiplier ||
                 !Finite(data.CritMultiplier) || data.CritMultiplier < 0f || data.CritMultiplier > 10000f ||
                 !VectorValid(data.EnemyPosition) || !VectorValid(data.ShooterPosition) || !VectorValid(data.HitPoint) ||
                 !VectorValid(data.Force, 10000000f) || !VectorValid(data.ShotDirection))

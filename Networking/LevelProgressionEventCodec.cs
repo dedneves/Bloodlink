@@ -8,7 +8,8 @@ namespace ULTRAKILL.Bloodlink.Networking
     {
         ArenaActivationRequest = 1,
         ArenaActivated = 2,
-        WaveAdvanced = 3
+        WaveAdvanced = 3,
+        HealthWaveAdvanced = 4
     }
 
     public sealed class LevelProgressionEventData
@@ -91,7 +92,8 @@ namespace ULTRAKILL.Bloodlink.Networking
         private static void ValidateKind(LevelProgressionEventKind kind)
         {
             if (kind != LevelProgressionEventKind.ArenaActivationRequest &&
-                kind != LevelProgressionEventKind.ArenaActivated && kind != LevelProgressionEventKind.WaveAdvanced)
+                kind != LevelProgressionEventKind.ArenaActivated && kind != LevelProgressionEventKind.WaveAdvanced &&
+                kind != LevelProgressionEventKind.HealthWaveAdvanced)
                 throw new ArgumentOutOfRangeException(nameof(kind));
         }
 
@@ -107,12 +109,8 @@ namespace ULTRAKILL.Bloodlink.Networking
         {
             if (string.IsNullOrEmpty(path) || path.Length > MaxPathBytes)
                 throw new ArgumentException("Object path is empty or too long.", nameof(path));
-            foreach (var segment in path.Split('/'))
-            {
-                string objectName; int ordinal;
-                if (!StableHierarchyPath.TryDecodeSegment(segment, out objectName, out ordinal))
-                    throw new ArgumentException("Object path must contain stable named segments.", nameof(path));
-            }
+            if (!StableHierarchyPath.IsAddressablePath(path))
+                throw new ArgumentException("Object path must contain stable named segments.", nameof(path));
         }
     }
 }

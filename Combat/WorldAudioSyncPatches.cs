@@ -10,7 +10,7 @@ namespace ULTRAKILL.Bloodlink.Combat
     {
         private static void Postfix(AudioSource __instance, AudioClip clip)
         {
-            BloodlinkPlugin.Instance?.NotifyLocalWorldAudio(__instance, clip, 1f);
+            BloodlinkPlugin.Instance?.NotifyLocalWorldAudio(__instance, clip, 1f, true);
         }
     }
 
@@ -19,8 +19,16 @@ namespace ULTRAKILL.Bloodlink.Combat
     {
         private static void Postfix(AudioSource __instance, AudioClip clip, float volumeScale)
         {
-            BloodlinkPlugin.Instance?.NotifyLocalWorldAudio(__instance, clip, volumeScale);
+            BloodlinkPlugin.Instance?.NotifyLocalWorldAudio(__instance, clip, volumeScale, true);
         }
+    }
+
+    // Footsteps start a moment after they are asked for.
+    [HarmonyPatch(typeof(AudioSourceExtensions), nameof(AudioSourceExtensions.PlayDelayed), new[] { typeof(AudioSource), typeof(float), typeof(bool) })]
+    internal static class AudioSourcePlayDelayedRecordingPatch
+    {
+        private static void Postfix(AudioSource __0, float __1)
+        { if (__0 != null) BloodlinkPlugin.Instance?.RecordReplayAudio(__0, __0.clip, 1f, int.MaxValue, false, __1); }
     }
 
     [HarmonyPatch(typeof(AudioSource), nameof(AudioSource.Play), new Type[0])]

@@ -38,6 +38,19 @@ namespace ULTRAKILL.Bloodlink.Networking
                 reservations[token.ToLowerInvariant()] = new ReconnectReservation(playerId, playerName, snapshot.Clone(), expiresAt);
         }
 
+        // The level started again, or a checkpoint brought the fallen back, while
+        // this player was away: they come back like everybody who stayed.
+        public void Revive(ushort health, bool everyone)
+        {
+            lock (gate)
+                foreach (var reservation in reservations.Values)
+                {
+                    var state = reservation.Snapshot;
+                    if (!everyone && state.Health != 0 && (state.MovementFlags & 4) == 0) continue;
+                    state.Health = health; state.MovementFlags = (byte)(state.MovementFlags & ~4);
+                }
+        }
+
         public bool TryTake(string token, float now, out ReconnectReservation reservation)
         {
             reservation = null;

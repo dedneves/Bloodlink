@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ReworkChecks.cs" />
+    <Compile Include="../Core/IncrementalTreeWalk.cs" /><Compile Include="../Core/FrameWorkBudget.cs" />
+    <Compile Include="../Networking/FraudAttackCodec.cs" /><Compile Include="../Networking/FraudAttackSnapshot.cs" />
+    <Compile Include="../Networking/PlayerProjectileCodec.cs" /><Compile Include="../Networking/SprayProjectileCodec.cs" />
+    <Compile Include="../Networking/MinigameCodec.cs" /><Compile Include="../Networking/FireCodec.cs" />
+    <Compile Include="../Networking/AttackRevisionWindow.cs" /><Compile Include="../Networking/NetworkMessage.cs" />
+    <Reference Include="UnityEngine.CoreModule"><HintPath>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\ULTRAKILL_Data\Managed\UnityEngine.CoreModule.dll</HintPath></Reference>
+      <Compile Include="../Networking/NativeEnemyEffectKind.cs" />
+  </ItemGroup>
+</Project>

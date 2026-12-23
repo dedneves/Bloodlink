@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using HarmonyLib;
 using ULTRAKILL.Bloodlink.Core;
@@ -17,7 +16,6 @@ namespace ULTRAKILL.Bloodlink.Combat
         public uint PickupKey;
         public WeaponPickupKind Kind;
         public byte Slot;
-        public byte Variation;
     }
 
     internal enum WeaponPickupKind : byte
@@ -29,12 +27,11 @@ namespace ULTRAKILL.Bloodlink.Combat
 
     internal static class WeaponPickupCodec
     {
-        private const int PayloadLength = 11;
+        private const int PayloadLength = 10;
 
-        public static byte[] Encode(uint sequence, uint pickupKey, WeaponPickupKind kind, byte slot, byte variation)
+        public static byte[] Encode(uint sequence, uint pickupKey, WeaponPickupKind kind, byte slot)
         {
-            if (sequence == 0 || pickupKey == 0 || !IsValidSlot(kind, slot) ||
-                variation >= WeaponInventoryPolicy.VariationsPerSlot) throw new ArgumentOutOfRangeException();
+            if (sequence == 0 || pickupKey == 0 || !IsValidSlot(kind, slot)) throw new ArgumentOutOfRangeException(nameof(slot));
             using (var stream = new MemoryStream(PayloadLength))
             using (var writer = new BinaryWriter(stream))
             {
@@ -42,7 +39,6 @@ namespace ULTRAKILL.Bloodlink.Combat
                 writer.Write(pickupKey);
                 writer.Write((byte)kind);
                 writer.Write(slot);
-                writer.Write(variation);
                 return stream.ToArray();
             }
         }
@@ -58,12 +54,9 @@ namespace ULTRAKILL.Bloodlink.Combat
                     Sequence = reader.ReadUInt32(),
                     PickupKey = reader.ReadUInt32(),
                     Kind = (WeaponPickupKind)reader.ReadByte(),
-                    Slot = reader.ReadByte(),
-                    Variation = reader.ReadByte()
+                    Slot = reader.ReadByte()
                 };
-                if (request.Sequence == 0 || request.PickupKey == 0 || !IsValidSlot(request.Kind, request.Slot) ||
-                    request.Variation >= WeaponInventoryPolicy.VariationsPerSlot ||
-                    (request.Kind != WeaponPickupKind.Weapon && request.Variation != 0))
+                if (request.Sequence == 0 || request.PickupKey == 0 || !IsValidSlot(request.Kind, request.Slot))
                     throw new InvalidDataException("Invalid weapon pickup values.");
                 return request;
             }
@@ -78,34 +71,41 @@ namespace ULTRAKILL.Bloodlink.Combat
         }
     }
 
-    internal sealed class WeaponPickupSync
+    internal sealed partial class WeaponPickupSync
     {
-        private sealed class Descriptor { public WeaponPickupKind Kind; public byte Slot; public Vector3 Position; }
+        private sealed class Descriptor
+        {
+            public WeaponPickupKind Kind;
+            public byte Slot;
+            public Vector3 Position;
+            public Component Source;
+            public bool Offered, Announced;
+            public byte[] Availability;
+        }
         private readonly Dictionary<uint, Descriptor> descriptors = new Dictionary<uint, Descriptor>();
         private readonly Dictionary<ulong, byte[]> grantReceipts = new Dictionary<ulong, byte[]>();
 
         public void CaptureScene()
         {
+            Reset();
             descriptors.Clear();
-            foreach (var pickup in Resources.FindObjectsOfTypeAll<WeaponPickUp>()) if (pickup != null && pickup.gameObject.scene.IsValid()) Remember(pickup);
-            foreach (var pickup in Resources.FindObjectsOfTypeAll<AltPickUp>()) if (pickup != null && pickup.gameObject.scene.IsValid()) Remember(pickup);
+            DiscoverAuthoredPickups();
         }
         private void Remember(WeaponPickUp pickup)
         {
             var key = GetStableKey(pickup); if (key == 0 || pickup.inventorySlot < 0 || pickup.inventorySlot > 5) return;
-            descriptors[key] = new Descriptor { Kind = pickup.arm ? WeaponPickupKind.Arm : WeaponPickupKind.Weapon, Slot = (byte)pickup.inventorySlot, Position = pickup.transform.position };
+            Remember(key, pickup, pickup.arm ? WeaponPickupKind.Arm : WeaponPickupKind.Weapon, (byte)pickup.inventorySlot);
         }
         private void Remember(AltPickUp pickup)
         {
             var key = GetStableKey(pickup); var slot = GetSlotFromPreference(pickup.pPref); if (key == 0 || slot == 0) return;
-            descriptors[key] = new Descriptor { Kind = WeaponPickupKind.Alternate, Slot = slot, Position = pickup.transform.position };
+            Remember(key, pickup, WeaponPickupKind.Alternate, slot);
         }
         private sealed class PendingRequest
         {
             public uint Sequence;
             public WeaponPickupKind Kind;
             public byte Slot;
-            public byte Variation;
             public Component Pickup;
             public float RetryAt;
             public float GrantExpiresAt;
@@ -114,6 +114,9 @@ namespace ULTRAKILL.Bloodlink.Combat
 
         private readonly Dictionary<uint, PendingRequest> pendingRequests = new Dictionary<uint, PendingRequest>();
         private readonly Dictionary<uint, byte[]> deferredGrants = new Dictionary<uint, byte[]>();
+        // Reused key copies for the per-frame client retry loop (it ran with two
+        // fresh lists every frame while any pickup request was outstanding).
+        private readonly List<uint> grantKeyScratch = new List<uint>(), dueScratch = new List<uint>();
         private readonly HashSet<WeaponPickUp> authorizedLocalActivations = new HashSet<WeaponPickUp>();
         private readonly HashSet<AltPickUp> authorizedLocalAlternateActivations = new HashSet<AltPickUp>();
         private readonly ReliableEventSequenceTracker requestSequences = new ReliableEventSequenceTracker();
@@ -130,6 +133,7 @@ namespace ULTRAKILL.Bloodlink.Combat
             requestRateLimiter.Clear();
             nextRequestSequence = 0;
             grantReceipts.Clear();
+            ResetAvailability();
         }
 
         public void RemovePlayer(uint playerId)
@@ -151,25 +155,13 @@ namespace ULTRAKILL.Bloodlink.Combat
             if (pickup.arm)
             {
                 if (pickup.inventorySlot < 0 || pickup.inventorySlot > 2) return false;
-                return SendRequest(network, key, WeaponPickupKind.Arm, (byte)pickup.inventorySlot, 0, pickup);
+                return SendRequest(network, key, WeaponPickupKind.Arm, (byte)pickup.inventorySlot, pickup);
             }
             if (pickup.inventorySlot < 1 || pickup.inventorySlot > WeaponInventoryPolicy.Slots) return false;
 
-            var slotIndex = pickup.inventorySlot - 1;
             var guns = MonoSingleton<GunControl>.Instance;
-            if (guns == null || guns.slots == null || slotIndex < 0 || slotIndex >= guns.slots.Count) return false;
-            var variations = guns.slots[slotIndex];
-            if (variations == null) return false;
-            var variation = -1;
-            var prefabName = pickup.weapon != null ? pickup.weapon.name + "(Clone)" : string.Empty;
-            for (var i = 0; i < variations.Count && i < WeaponInventoryPolicy.VariationsPerSlot; i++)
-            {
-                if (variations[i] != null && variations[i].name == prefabName) { variation = i; break; }
-            }
-            if (variation < 0) variation = variations.Count;
-            if (variation < 0 || variation >= WeaponInventoryPolicy.VariationsPerSlot) return false;
-
-            return SendRequest(network, key, WeaponPickupKind.Weapon, (byte)pickup.inventorySlot, (byte)variation, pickup);
+            if (guns == null || guns.slots == null || pickup.inventorySlot > guns.slots.Count) return false;
+            return SendRequest(network, key, WeaponPickupKind.Weapon, (byte)pickup.inventorySlot, pickup);
         }
 
         public bool ShouldActivate(NetworkService network, AltPickUp pickup)
@@ -180,10 +172,10 @@ namespace ULTRAKILL.Bloodlink.Combat
             var slot = GetSlotFromPreference(pickup.pPref);
             var key = GetStableKey(pickup);
             if (slot == 0 || key == 0 || pendingRequests.ContainsKey(key)) return false;
-            return SendRequest(network, key, WeaponPickupKind.Alternate, slot, 0, pickup);
+            return SendRequest(network, key, WeaponPickupKind.Alternate, slot, pickup);
         }
 
-        private bool SendRequest(NetworkService network, uint key, WeaponPickupKind kind, byte slot, byte variation, Component pickup)
+        private bool SendRequest(NetworkService network, uint key, WeaponPickupKind kind, byte slot, Component pickup)
         {
             unchecked { nextRequestSequence++; }
             if (nextRequestSequence == 0) nextRequestSequence = 1;
@@ -192,23 +184,24 @@ namespace ULTRAKILL.Bloodlink.Combat
                 Sequence = nextRequestSequence,
                 Kind = kind,
                 Slot = slot,
-                Variation = variation,
                 Pickup = pickup,
                 RetryAt = Time.unscaledTime + 1.25f,
                 Attempts = 1
             };
             pendingRequests[key] = pending;
             if (!network.SendToHost(MessageType.WeaponPickupRequest,
-                WeaponPickupCodec.Encode(nextRequestSequence, key, kind, slot, variation)))
+                WeaponPickupCodec.Encode(nextRequestSequence, key, kind, slot)))
                 pendingRequests.Remove(key);
             return false;
         }
 
         public void Update(NetworkService network)
         {
-            if (network == null || !network.IsConnected || network.IsHost || pendingRequests.Count == 0) return;
+            if (network == null || !network.IsConnected) return;
+            UpdateAvailability(network);
+            if (network.IsHost || pendingRequests.Count == 0) return;
             var now = Time.unscaledTime;
-            var grantKeys = new List<uint>(deferredGrants.Keys);
+            var grantKeys = grantKeyScratch; grantKeys.Clear(); grantKeys.AddRange(deferredGrants.Keys);
             for (var i = 0; i < grantKeys.Count; i++)
             {
                 PendingRequest waiting;
@@ -225,7 +218,8 @@ namespace ULTRAKILL.Bloodlink.Combat
                     ReceiveGrant(deferredGrants[grantKeys[i]]);
                 }
             }
-            var due = new List<uint>();
+            grantKeys.Clear();
+            var due = dueScratch; due.Clear();
             foreach (var pair in pendingRequests)
                 if (!deferredGrants.ContainsKey(pair.Key) && now >= pair.Value.RetryAt) due.Add(pair.Key);
 
@@ -242,20 +236,22 @@ namespace ULTRAKILL.Bloodlink.Combat
                 pending.Attempts++;
                 pending.RetryAt = now + 1.25f;
                 network.SendToHost(MessageType.WeaponPickupRequest,
-                    WeaponPickupCodec.Encode(pending.Sequence, key, pending.Kind, pending.Slot, pending.Variation));
+                    WeaponPickupCodec.Encode(pending.Sequence, key, pending.Kind, pending.Slot));
             }
+            due.Clear();
         }
 
         public bool TryAuthorizeRequest(uint senderId, byte[] payload, NetworkService network, out byte[] grant)
         {
             grant = null;
-            if (network == null || !network.IsHost || !network.Players.ContainsKey(senderId)) return false;
+            if (network == null || !network.IsHost || !network.SceneSnapshotSyncReady ||
+                !network.Players.ContainsKey(senderId) || !network.HasFreshPlayerSnapshot(senderId, 1f)) return false;
             var request = WeaponPickupCodec.Decode(payload);
             var receipt = ((ulong)senderId << 32) | request.Sequence;
             if (grantReceipts.TryGetValue(receipt, out grant)) return true;
-            if (!requestSequences.TryAccept(senderId, request.Sequence) || !requestRateLimiter.TryAccept(senderId, Time.unscaledTime)) return false;
+            if (!requestRateLimiter.TryAccept(senderId, Time.unscaledTime)) return false;
             var player = network.Players[senderId];
-            if (player == null || (player.MovementFlags & 4) != 0) return false;
+            if (player == null || player.Health == 0 || (player.MovementFlags & 4) != 0) return false;
             Descriptor descriptor;
             if (!descriptors.TryGetValue(request.PickupKey, out descriptor))
             {
@@ -264,11 +260,17 @@ namespace ULTRAKILL.Bloodlink.Combat
                 else { var pickup = FindWeaponPickup(request.PickupKey); if (pickup != null) Remember(pickup); }
                 if (!descriptors.TryGetValue(request.PickupKey, out descriptor)) return false;
             }
-            if (descriptor.Kind != request.Kind || descriptor.Slot != request.Slot ||
-                (descriptor.Position - player.Position).sqrMagnitude > 25f * 25f) return false;
-            if (request.Kind == WeaponPickupKind.Weapon) network.AuthorizeWeaponUnlock(senderId, request.Slot, request.Variation);
-            grant = WeaponPickupCodec.Encode(request.Sequence, request.PickupKey, request.Kind, request.Slot, request.Variation);
+            CaptureOffer(descriptor);
+            if (!descriptor.Offered || descriptor.Kind != request.Kind || descriptor.Slot != request.Slot ||
+                (descriptor.Position - player.Position).sqrMagnitude > 10f * 10f ||
+                !requestSequences.TryAccept(senderId, request.Sequence)) return false;
+            grant = WeaponPickupCodec.Encode(request.Sequence, request.PickupKey, request.Kind, request.Slot);
             grantReceipts[receipt] = grant;
+            if (descriptor.Source is WeaponPickUp shared && shared.activateOnPickup != null &&
+                SceneObjectIdentity.IsCurrentScene(shared.activateOnPickup.scene.name) &&
+                SceneObjectIdentity.HasPrimedIdentity(shared.activateOnPickup.transform) &&
+                !SceneObjectIdentity.IsCheckpointBackup(shared.activateOnPickup.transform) && !shared.activateOnPickup.activeSelf)
+                shared.activateOnPickup.SetActive(true);
             return true;
         }
 
@@ -279,10 +281,12 @@ namespace ULTRAKILL.Bloodlink.Combat
             if (!pendingRequests.TryGetValue(grant.PickupKey, out expected) || expected.Sequence != grant.Sequence || expected.Kind != grant.Kind) return;
 
             Component pickup;
-            MethodInfo activate;
             if (grant.Kind == WeaponPickupKind.Weapon || grant.Kind == WeaponPickupKind.Arm)
             {
-                var weaponPickup = FindWeaponPickup(grant.PickupKey);
+                bool ready = grant.Kind == WeaponPickupKind.Arm ? MonoSingleton<FistControl>.Instance != null : MonoSingleton<GunControl>.Instance != null;
+                if (!ready) { DeferGrant(grant.PickupKey, expected, payload); return; }
+                var weaponPickup = expected.Pickup as WeaponPickUp;
+                if (weaponPickup == null) weaponPickup = FindWeaponPickup(grant.PickupKey);
                 if (weaponPickup == null || weaponPickup.arm != (grant.Kind == WeaponPickupKind.Arm) ||
                     weaponPickup.inventorySlot != grant.Slot)
                 {
@@ -291,36 +295,32 @@ namespace ULTRAKILL.Bloodlink.Combat
                 }
                 authorizedLocalActivations.Add(weaponPickup);
                 pickup = weaponPickup;
-                activate = AccessTools.Method(typeof(WeaponPickUp), "GotActivated");
             }
             else
             {
-                var alternatePickup = FindAlternatePickup(grant.PickupKey);
-                if (alternatePickup == null || GetSlotFromPreference(alternatePickup.pPref) != grant.Slot || grant.Variation != 0)
+                if (MonoSingleton<GunSetter>.Instance == null) { DeferGrant(grant.PickupKey, expected, payload); return; }
+                var alternatePickup = expected.Pickup as AltPickUp;
+                if (alternatePickup == null) alternatePickup = FindAlternatePickup(grant.PickupKey);
+                if (alternatePickup == null || GetSlotFromPreference(alternatePickup.pPref) != grant.Slot)
                 {
                     DeferGrant(grant.PickupKey, expected, payload);
                     return;
                 }
                 authorizedLocalAlternateActivations.Add(alternatePickup);
                 pickup = alternatePickup;
-                activate = AccessTools.Method(typeof(AltPickUp), "GotActivated");
             }
             pendingRequests.Remove(grant.PickupKey);
             deferredGrants.Remove(grant.PickupKey);
             try
             {
-                if (activate == null)
-                {
-                    if (pickup is WeaponPickUp) authorizedLocalActivations.Remove((WeaponPickUp)pickup);
-                    else if (pickup is AltPickUp) authorizedLocalAlternateActivations.Remove((AltPickUp)pickup);
-                    return;
-                }
-                activate.Invoke(pickup, null);
+                if (pickup is WeaponPickUp weapon) weapon.GotActivated();
+                else if (pickup is AltPickUp alternate) alternate.GotActivated();
+                locallyConsumed.Add(grant.PickupKey);
             }
-            catch
+            finally
             {
-                if (pickup is WeaponPickUp) authorizedLocalActivations.Remove((WeaponPickUp)pickup);
-                else if (pickup is AltPickUp) authorizedLocalAlternateActivations.Remove((AltPickUp)pickup);
+                if (pickup is WeaponPickUp weapon) authorizedLocalActivations.Remove(weapon);
+                else if (pickup is AltPickUp alternate) authorizedLocalAlternateActivations.Remove(alternate);
             }
         }
 
@@ -333,22 +333,22 @@ namespace ULTRAKILL.Bloodlink.Combat
 
         private static WeaponPickUp FindWeaponPickup(uint key)
         {
-            var pickups = Resources.FindObjectsOfTypeAll<WeaponPickUp>();
+            var pickups = SceneQuery.FindInActiveScene<WeaponPickUp>(true);
             for (var i = 0; i < pickups.Length; i++)
             {
                 var pickup = pickups[i];
-                if (pickup != null && pickup.gameObject.scene.IsValid() && GetStableKey(pickup) == key) return pickup;
+                if (Authored(pickup) && GetStableKey(pickup) == key) return pickup;
             }
             return null;
         }
 
         private static AltPickUp FindAlternatePickup(uint key)
         {
-            var pickups = Resources.FindObjectsOfTypeAll<AltPickUp>();
+            var pickups = SceneQuery.FindInActiveScene<AltPickUp>(true);
             for (var i = 0; i < pickups.Length; i++)
             {
                 var pickup = pickups[i];
-                if (pickup != null && pickup.gameObject.scene.IsValid() && GetStableKey(pickup) == key) return pickup;
+                if (Authored(pickup) && GetStableKey(pickup) == key) return pickup;
             }
             return null;
         }

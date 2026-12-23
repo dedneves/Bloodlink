@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using ULTRAKILL.Bloodlink.Core;
 using ULTRAKILL.Bloodlink.Networking;
 using UnityEngine;
 
@@ -150,11 +151,14 @@ namespace ULTRAKILL.Bloodlink.Levels
         private float resolveTimer;
         private sealed class PredictedDoor { public Door Door; public DoorMutationEvent Original; public float ExpiresAt; }
         private readonly Dictionary<uint, PredictedDoor> predictions = new Dictionary<uint, PredictedDoor>();
+        private static readonly Dictionary<uint, Door> doorLookup = new Dictionary<uint, Door>();
+        private static float nextDoorLookup;
 
         public static bool IsApplyingRemote { get; private set; }
 
         public void Reset()
         {
+            doorLookup.Clear(); nextDoorLookup = 0;
             predictions.Clear();
             pendingByDoor.Clear();
             requestSequences.Clear();
@@ -169,36 +173,42 @@ namespace ULTRAKILL.Bloodlink.Levels
 
         public void ResetForScene()
         {
+            doorLookup.Clear(); nextDoorLookup = 0;
             predictions.Clear();
             pendingByDoor.Clear();
             compoundMutations.Clear();
             resolveTimer = 0f;
         }
 
+        private readonly List<uint> doorScratch = new List<uint>();
         public void Update(NetworkService network, float deltaTime)
         {
             if (network == null || network.IsHost) return;
             if (predictions.Count > 0)
-                foreach (var key in new List<uint>(predictions.Keys))
+            {
+                doorScratch.Clear(); doorScratch.AddRange(predictions.Keys);
+                foreach (var key in doorScratch)
                 {
                     var pending = predictions[key];
                     if (Time.unscaledTime < pending.ExpiresAt) continue;
-                    if (pending.Door != null) ApplyMutation(pending.Door, pending.Original);
+                    if (pending.Door != null && !DeferClose(pending.Door, pending.Original)) ApplyMutation(pending.Door, pending.Original);
                     predictions.Remove(key);
                 }
+            }
             if (pendingByDoor.Count == 0) return;
             resolveTimer += Mathf.Max(0f, deltaTime);
             if (resolveTimer < 0.25f) return;
             var elapsed = resolveTimer;
             resolveTimer = 0f;
 
-            var applied = new List<uint>();
+            var applied = doorScratch; applied.Clear();
             foreach (var pair in pendingByDoor)
             {
                 pair.Value.Age += elapsed;
                 var door = FindDoor(pair.Key);
                 if (door != null)
                 {
+                    if (DeferClose(door, pair.Value.State)) continue;
                     ApplyMutation(door, pair.Value.State);
                     applied.Add(pair.Key);
                 }
@@ -255,11 +265,11 @@ namespace ULTRAKILL.Bloodlink.Levels
         public void SendCurrentToPlayer(NetworkService network, uint playerId)
         {
             if (network == null || !network.IsHost || !network.IsConnected || playerId == 0) return;
-            var doors = Resources.FindObjectsOfTypeAll<Door>();
+            var doors = ULTRAKILL.Bloodlink.Core.SceneQuery.Find<Door>(true);
             for (var i = 0; i < doors.Length; i++)
             {
                 var door = doors[i];
-                if (door == null || !door.gameObject.scene.IsValid()) continue;
+                if (door == null || !SceneObjectIdentity.IsCurrentScene(door.gameObject.scene.name) || SceneObjectIdentity.IsCheckpointBackup(door.transform)) continue;
                 var key = GetStableKey(door);
                 if (key == 0) continue;
                 var state = CreateState(door, key, DoorMutation.Snapshot);
@@ -275,15 +285,23 @@ namespace ULTRAKILL.Bloodlink.Levels
             var state = DoorStateCodec.Decode(payload);
             if (lastReceivedSequence != 0 && !IsNewer(state.Sequence, lastReceivedSequence)) return;
             predictions.Remove(state.DoorKey);
+            pendingByDoor.Remove(state.DoorKey); // a postponed close is older than this
             lastReceivedSequence = state.Sequence;
             var door = FindDoor(state.DoorKey);
-            if (door == null)
+            if (door == null || DeferClose(door, state))
             {
                 if (pendingByDoor.Count < 512 || pendingByDoor.ContainsKey(state.DoorKey))
                     pendingByDoor[state.DoorKey] = new PendingState { State = state };
                 return;
             }
             ApplyMutation(door, state);
+        }
+
+        private static bool DeferClose(Door door, DoorMutationEvent state)
+        {
+            bool closes = state.Mutation == DoorMutation.Close || state.Mutation == DoorMutation.Snapshot && !state.Open;
+            if (!DoorClosePolicy.MayWait(closes, state.Force, door.startOpen)) return false;
+            return DoorPresence.AnyLivingPlayerNear(door, BloodlinkPlugin.Instance?.Network);
         }
 
         public void RemovePlayer(uint playerId)
@@ -384,13 +402,17 @@ namespace ULTRAKILL.Bloodlink.Levels
 
         private static Door FindDoor(uint key)
         {
-            var doors = Resources.FindObjectsOfTypeAll<Door>();
-            for (var i = 0; i < doors.Length; i++)
+            if (doorLookup.TryGetValue(key, out var known) && known != null &&
+                SceneObjectIdentity.IsCurrentScene(known.gameObject.scene.name) && !SceneObjectIdentity.IsCheckpointBackup(known.transform) && GetStableKey(known) == key) return known;
+            if (Time.unscaledTime < nextDoorLookup) return null;
+            nextDoorLookup = Time.unscaledTime + .25f;
+            doorLookup.Clear();
+            foreach (var door in ULTRAKILL.Bloodlink.Core.SceneQuery.Find<Door>(true))
             {
-                var door = doors[i];
-                if (door != null && door.gameObject.scene.IsValid() && GetStableKey(door) == key) return door;
+                if (door == null || !SceneObjectIdentity.IsCurrentScene(door.gameObject.scene.name) || SceneObjectIdentity.IsCheckpointBackup(door.transform)) continue;
+                var identity = GetStableKey(door); if (identity != 0) doorLookup[identity] = door;
             }
-            return null;
+            return doorLookup.TryGetValue(key, out known) ? known : null;
         }
 
         private static bool IsNewer(uint candidate, uint previous)

@@ -18,15 +18,16 @@ namespace ULTRAKILL.Bloodlink.Core
 {
     [DefaultExecutionOrder(10000)]
     [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
-    public sealed class BloodlinkPlugin : BaseUnityPlugin
+    public sealed partial class BloodlinkPlugin : BaseUnityPlugin
     {
         public const string PluginGuid = "org.bloodlink.ultrakill.coop";
         private const string MultiplayerPanelStateKey = "bloodlink-multiplayer-panel";
         private const string LevelOverlayStateKey = "bloodlink-level-loading-overlay";
         public const string PluginName = "ULTRAKILL CO-OP: BLOODLINK";
-        public const string PluginVersion = "0.112.0";
+        public const string PluginVersion = "0.156.0";
         public static BloodlinkPlugin Instance { get; private set; }
         internal void LogRemoteAnimatorDiagnostics(string message) { Logger.LogInfo(message); }
+        internal void LogPresentationWarning(string message) { Logger.LogWarning(message); }
         private static readonly int[] availableMissions = BuildAvailableMissions();
 
         private readonly NetworkService network = new NetworkService();
@@ -67,20 +68,27 @@ namespace ULTRAKILL.Bloodlink.Core
         private readonly HashSet<uint> presentRemotePlayers = new HashSet<uint>();
         private readonly List<uint> removedRemotePlayerIds = new List<uint>();
         private readonly WeaponFireRateLimiter fireRateLimiter = new WeaponFireRateLimiter(64f, 128f);
+        // Beam segments and weapon explosions: presentation-only records that
+        // share the WeaponFire channel. Separate budget so they never starve fire.
+        private readonly WeaponFireRateLimiter weaponEffectRateLimiter = new WeaponFireRateLimiter(48f, 96f);
+        private readonly WeaponFireRateLimiter localWeaponEffectRateLimiter = new WeaponFireRateLimiter(48f, 96f);
         private readonly WeaponFireRateLimiter animationRateLimiter = new WeaponFireRateLimiter(3f, 10f);
-        private readonly WeaponFireRateLimiter coinProjectileRateLimiter = new WeaponFireRateLimiter(4f, 6f);
-        private readonly WeaponFireRateLimiter nailProjectileRateLimiter = new WeaponFireRateLimiter(48f, 80f);
-        private readonly WeaponFireRateLimiter rocketProjectileRateLimiter = new WeaponFireRateLimiter(64f, 80f);
         private readonly WindowedEventSequenceTracker damageRequestSequences = new WindowedEventSequenceTracker();
         private readonly ReliableEventSequenceTracker playerVitalsRequestSequences = new ReliableEventSequenceTracker();
         private readonly DamageRequestRateLimiter damageRequestRateLimiter = new DamageRequestRateLimiter(512f, 2048f);
         private readonly DamageRequestRateLimiter resyncRequestRateLimiter = new DamageRequestRateLimiter(1f, 0.2f);
-        private readonly DamageRequestRateLimiter playerVitalsRateLimiter = new DamageRequestRateLimiter(12f, 24f);
+        private readonly DamageRequestRateLimiter playerVitalsRateLimiter = new DamageRequestRateLimiter(24f, 40f);
         private readonly ReliableEventSequenceTracker secretBonusSequences = new ReliableEventSequenceTracker();
         private readonly DamageRequestRateLimiter secretBonusRateLimiter = new DamageRequestRateLimiter(4f, 8f);
+        private readonly ReliableEventSequenceTracker traversalClaimSequences = new ReliableEventSequenceTracker();
+        private readonly DamageRequestRateLimiter traversalClaimRateLimiter = new DamageRequestRateLimiter(12f, 16f);
         private readonly List<SecretBonusLocation> collectedSecretBonuses = new List<SecretBonusLocation>();
         private readonly Dictionary<string, PendingSecretBonus> pendingSecretBonusRelays = new Dictionary<string, PendingSecretBonus>();
+        private SecretBonusLocation pendingClientSecretBonus;
+        private string pendingClientSecretBonusKey = "";
+        private float pendingClientSecretBonusNextAt, pendingClientSecretBonusExpiresAt;
         private NewMovement localPlayer;
+        private float nextLocalPlayerSearchAt;
         private Vector3 previousNetworkPlayerPosition;
         private float previousNetworkPlayerPositionAt;
         private bool hasPreviousNetworkPlayerPosition;
@@ -88,13 +96,9 @@ namespace ULTRAKILL.Bloodlink.Core
         private string playerName = "Player";
         private string lobbyName = "Bloodlink Room";
         private string password = "";
-        private string address = "127.0.0.1";
-        private string bindAddress = "0.0.0.0";
-        private string portText = "27015";
         private string status = "Offline";
         private int maxPlayers = 4;
         private int startMissionNumber = 1;
-        private Vector2 startMissionScroll;
         private bool isPublic = true;
         private bool showPanel;
         private bool panelCursorCaptured;
@@ -112,25 +116,20 @@ namespace ULTRAKILL.Bloodlink.Core
         private bool overlayPreviousPlayerInputLocked;
         private bool overlayPreviousCameraLocked;
         private bool overlayPreviousGameCursorLocked;
-        private int menuTab;
-        private Vector2 lobbyScroll;
-        private Vector2 panelContentScroll;
         private Texture2D panelTexture;
         private Texture2D accentTexture;
         private Texture2D accentHoverTexture;
-        private Texture2D fieldTexture;
         private Texture2D scrimTexture;
         private GUIStyle panelStyle;
         private GUIStyle scrimStyle;
-        private GUIStyle titleStyle;
         private GUIStyle sectionStyle;
         private GUIStyle labelStyle;
-        private GUIStyle statusStyle;
         private GUIStyle loadingStatusStyle;
-        private GUIStyle hudTextStyle;
         private GUIStyle buttonStyle;
         private GUIStyle selectedTabStyle;
-        private GUIStyle textFieldStyle;
+        private ConfigEntry<bool> performanceTracingConfig;
+        private ConfigEntry<int> backgroundFrameLimitConfig;
+        private ConfigEntry<bool> hideTeammateRoomsConfig;
         private ConfigEntry<string> primaryColorConfig;
         private ConfigEntry<string> secondaryColorConfig;
         private ConfigEntry<string> lightColorConfig;
@@ -142,9 +141,7 @@ namespace ULTRAKILL.Bloodlink.Core
         public bool FriendlyFireEnabled => network.IsHost ? friendlyFireConfig.Value : remoteFriendlyFire;
         private ConfigEntry<KeyCode> teamMarkerKeyConfig;
         private ConfigEntry<KeyCode> menuKeyConfig;
-        private ConfigEntry<string> relayProjectIdConfig;
-        private string relayJoinCode = string.Empty;
-        private bool relayStartPending;
+        private bool steamStartPending;
         private string primaryColorText;
         private string secondaryColorText;
         private string lightColorText;
@@ -172,7 +169,6 @@ namespace ULTRAKILL.Bloodlink.Core
         private uint glitchEffectSeed;
         private Vector3 pendingLocalPositionCorrection;
         private V1AppearancePreview appearancePreview;
-        private int appearanceColorPart;
         private byte previewWeaponSlot = 1;
         private byte previewWeaponVariation;
         private string lastSceneName;
@@ -185,10 +181,7 @@ namespace ULTRAKILL.Bloodlink.Core
         private bool automaticWorldResyncStarted;
         private float clientHitFeedbackUntil;
         private PlayerAnimations playerVisualTemplate;
-        private bool loggedMainMenuFallback;
-        private bool loggedPanelDraw;
         private bool loggedUpdate;
-        private bool loggedOnGui;
         private bool loggedMenuProbe;
         private bool mainMenuVisible;
         private bool hasSavedRunInBackground;
@@ -198,16 +191,51 @@ namespace ULTRAKILL.Bloodlink.Core
         public bool IsConnected { get { return network.IsConnected; } }
         internal bool HasActivePlayerMovement { get { return localPlayer != null && localPlayer.rb != null; } }
         internal bool IsMultiplayerPanelOpen { get { return showPanel; } }
-        internal bool IsUiInputLocked { get { return showPanel || loadingOverlayInputActive; } }
+        internal bool WatchingSomebodyElse => spectator.IsActive || cinemaCamera != null || replayActive;
+        internal bool IsUiInputLocked { get { return showPanel || loadingOverlayInputActive || chatTyping || cinemaCamera != null || replayActive || replayLoading; } }
+        internal TMPro.TMP_FontAsset NativeHudTextFont => nativeInfoFont != null ? nativeInfoFont : terminalFont;
+        internal Sprite NativePanelSprite => terminalTemplate != null ? terminalTemplate.GetComponent<UnityEngine.UI.Image>()?.sprite : null;
+        internal float NativePanelSpriteScale => terminalTemplate != null ? terminalTemplate.GetComponent<UnityEngine.UI.Image>().pixelsPerUnitMultiplier : 1f;
+        internal Font NativeHudFont => terminalFont != null ? terminalFont.sourceFontFile : null;
         public NetworkService Network { get { return network; } }
         public int SessionDifficulty { get; private set; } = 2;
         public int CooperativeMode { get; private set; }
+
+        // BepInEx's default WriteUnityLog=false drops UnityEngine.Debug output, so the
+        // mod's own Debug.LogWarning diagnostics (Fraud presentation, mechanisms,
+        // scene state) and exceptions thrown through mod code never reached
+        // LogOutput.log. Forward only those, rate-limited per message.
+        private readonly Dictionary<string, float> forwardedUnityLogs = new Dictionary<string, float>(StringComparer.Ordinal);
+        private bool forwardingUnityLog;
+        private void ForwardUnityLog(string condition, string stackTrace, LogType type)
+        {
+            if (forwardingUnityLog || type == LogType.Log || string.IsNullOrEmpty(condition)) return;
+            bool ours = condition.StartsWith("Bloodlink", StringComparison.Ordinal) ||
+                (stackTrace != null && stackTrace.IndexOf("ULTRAKILL.Bloodlink", StringComparison.Ordinal) >= 0);
+            if (!ours) return;
+            var key = condition.Length > 160 ? condition.Substring(0, 160) : condition;
+            float now = Time.unscaledTime;
+            if (forwardedUnityLogs.TryGetValue(key, out var until) && now < until) return;
+            if (forwardedUnityLogs.Count > 512) forwardedUnityLogs.Clear();
+            forwardedUnityLogs[key] = now + 5f;
+            forwardingUnityLog = true;
+            try
+            {
+                if (type == LogType.Warning) Logger.LogWarning("[Unity] " + condition);
+                else Logger.LogError("[Unity " + type + "] " + condition + (string.IsNullOrEmpty(stackTrace) ? "" : "\n" + stackTrace));
+            }
+            finally { forwardingUnityLog = false; }
+        }
 
         private void Awake()
         {
             DontDestroyOnLoad(transform.root.gameObject);
             Logger.LogInfo("Bloodlink startup: Awake entered.");
             Instance = this;
+            Application.logMessageReceived += ForwardUnityLog;
+            performanceTracingConfig = Config.Bind("Diagnostics", "PerformanceTracing", true, "Report bounded mod stage timings and frame spikes every five seconds while connected; no GPU measurement.");
+            backgroundFrameLimitConfig = Config.Bind("Performance", "BackgroundFrameLimit", 60, "Frame rate of the game window while another window is in front, during a co-op session. 0 leaves it unlimited.");
+            hideTeammateRoomsConfig = Config.Bind("Performance", "HideRoomsLoadedForTeammates", true, "Do not draw rooms the level already closed for you while a teammate is still inside them.");
             primaryColorConfig = Config.Bind("Appearance", "PrimaryColor", "#CC2F3D", "Main V1 armor color in #RRGGBB form.");
             secondaryColorConfig = Config.Bind("Appearance", "SecondaryColor", "#30343B", "Secondary V1 armor color in #RRGGBB form.");
             lightColorConfig = Config.Bind("Appearance", "LightColor", "#75D9FF", "V1 light/detail color in #RRGGBB form.");
@@ -220,16 +248,21 @@ namespace ULTRAKILL.Bloodlink.Core
             cooperativeModeConfig = Config.Bind("Multiplayer", "CooperativeMode", 0,
                 "Enemy durability profile: 0 Classic, 1 Balanced, 2 Chaos.");
             CooperativeMode = Mathf.Clamp(cooperativeModeConfig.Value, 0, 2);
+            InitializeModPreferences();
+            InitializeSteamPreferences();
+            InitializeVoice();
             friendlyFireConfig = Config.Bind("Multiplayer", "FriendlyFire", false, "Allow teammates to damage one another. Controlled by the host.");
+            terminalMovementSpeedConfig = Config.Bind("Multiplayer", "PlayerSpeedMultiplier", 1f, "Host-controlled player movement multiplier, from 0.5 to 1.5.");
             teamMarkerKeyConfig = Config.Bind("Multiplayer", "TeamMarkerKey", KeyCode.G,
                 "Key used to place a temporary marker for connected teammates.");
             menuKeyConfig = Config.Bind("Multiplayer", "MenuKey", KeyCode.F7,
                 "Key used to open and close the Bloodlink multiplayer panel.");
-            relayProjectIdConfig = Config.Bind("Unity Relay", "ProjectId", "f1193525-4982-4232-9f9c-7cc0a50be273",
-                "Unity Gaming Services Project ID used for Relay rooms.");
             primaryColorText = primaryColorConfig.Value;
             secondaryColorText = secondaryColorConfig.Value;
             lightColorText = lightColorConfig.Value;
+            if (!TerminalInputRules.IsRgb(primaryColorText)) primaryColorText = primaryColorConfig.Value = "#CC2F3D";
+            if (!TerminalInputRules.IsRgb(secondaryColorText)) secondaryColorText = secondaryColorConfig.Value = "#30343B";
+            if (!TerminalInputRules.IsRgb(lightColorText)) lightColorText = lightColorConfig.Value = "#75D9FF";
             UpdateAppearanceConfig();
             Logger.LogInfo("Bloodlink startup: configuration initialized. Menu key: " + menuKeyConfig.Value + ".");
             network.StatusChanged += OnNetworkStatus;
@@ -237,28 +270,74 @@ namespace ULTRAKILL.Bloodlink.Core
             network.PlayerLeft += OnPlayerLeft;
             network.PlayerLifecycleChanged += OnPlayerLifecycleChanged;
             network.LocalPositionReconciled += OnLocalPositionReconciled;
-            network.MessageReceived += OnNetworkMessage;
-            lastSceneName = SceneManager.GetActiveScene().name;
-            SceneObjectIdentity.PrimeScene(SceneManager.GetActiveScene());
-            sceneObjectStateSync.PrimeScene();
-            weaponPickupSync.CaptureScene();
+            network.MessageReceived += OnMeasuredNetworkMessage;
             SceneManager.sceneLoaded += OnSceneLoaded;
             SceneManager.sceneUnloaded += OnSceneUnloaded;
+            var initialScene = SceneManager.GetActiveScene();
+            if (initialScene.IsValid() && initialScene.isLoaded)
+            {
+                lastSceneName = initialScene.name;
+                SceneObjectIdentity.PrimeScene(initialScene);
+                sceneObjectStateSync.PrimeScene();
+                weaponPickupSync.CaptureScene();
+            }
             Logger.LogInfo("Bloodlink startup: applying Harmony patches.");
             new HarmonyLib.Harmony(PluginGuid).PatchAll();
             Logger.LogInfo("Bloodlink startup: Harmony patches applied.");
+            Logger.LogInfo("Bloodlink replication registry: " + ReplicationManifest.Summary());
             Logger.LogInfo($"{PluginName} {PluginVersion} loaded. Multiplayer bootstrap initialized.");
+        }
+
+        internal readonly NativeMechanismCoordinator NativeMechanisms = new NativeMechanismCoordinator();
+
+        internal void AcknowledgeNativeObject(GameObject target) => sceneObjectStateSync.ObserveAuthoritativeLifecycle(target);
+        internal void AcknowledgeNativeMechanism(UltrakillEvent events)
+        {
+            if(events==null)return;
+            if(events.toActivateObjects!=null)foreach(var target in events.toActivateObjects)AcknowledgeNativeObject(target);
+            if(events.toDisActivateObjects!=null)foreach(var target in events.toDisActivateObjects)AcknowledgeNativeObject(target);
+        }
+
+        private void FixedUpdate()
+        {
+            PerformanceTrace.FixedStep();
+            NativeMechanisms.FixedUpdate(network, Time.fixedDeltaTime);
+            ItemSync.FixedUpdate(network, Time.fixedDeltaTime);
+            enemyExplosionSync.FixedUpdate(network);
         }
 
         private void Update()
         {
+            if (replayActive || replayLoading) return;
+            PerformanceTrace.Configure(network.IsConnected && performanceTracingConfig != null && performanceTracingConfig.Value);
+            PerformanceTrace.Frame(Time.unscaledDeltaTime);
+            if (PerformanceTrace.Enabled) EngineLoopTrace.Install(message => Logger.LogWarning(message));
+            BackgroundFrameLimit.Update(network.IsConnected, !string.IsNullOrEmpty(SceneHelper.PendingScene), backgroundFrameLimitConfig.Value);
+            FrameSpiral.Update(network.IsConnected, !string.IsNullOrEmpty(SceneHelper.PendingScene));
+            RoomView.Enabled = hideTeammateRoomsConfig.Value;
+            UpdateCinemaShortcuts();
+            using (PerformanceTrace.Measure(PerformanceStage.Voice)) UpdateVoice();
+            UpdateChat();
+            UpdateSlashCheats();
+            UpdateSteam();
+            UpdateTerminalProfiles();
+            UpdateNativeTerminal();
             if (!loggedUpdate)
             {
                 loggedUpdate = true;
                 Logger.LogInfo("Update active. Scene: '" + SceneManager.GetActiveScene().name + "'.");
             }
-            if (localPlayer == null) localPlayer = FindObjectOfType<NewMovement>();
-            if (localGun == null) localGun = FindObjectOfType<GunControl>();
+            // FindObjectOfType walks the whole scene. While the player or gun does not
+            // exist (loading, menus, cutscenes) look again at most four times a second.
+            if ((localPlayer == null || localGun == null) && Time.unscaledTime >= nextLocalPlayerSearchAt)
+            {
+                nextLocalPlayerSearchAt = Time.unscaledTime + .25f;
+                if (localPlayer == null) localPlayer = FindObjectOfType<NewMovement>();
+                if (localGun == null) localGun = FindObjectOfType<GunControl>();
+            }
+            UpdateTerminalMovementRule();
+            UpdateChessGameMode();
+            MuseumChessSession.Update(this);
             EncounterRecovery.ObserveBoss(this);
             UpdateFallRecovery();
             if (localPlayer != null)
@@ -280,12 +359,16 @@ namespace ULTRAKILL.Bloodlink.Core
                             : wasDead ? network.MaximumPlayerHealth : player.Health;
                         network.SetAuthoritativePlayerVitals(player.PlayerId, restoredHealth, false);
                     }
+                    network.ReviveReservedSeats(false);
                     pendingSceneVitalsReset = false;
                 }
                 UpdateAppearanceConfig();
                 network.SetLocalAppearance(localPrimaryColor, localSecondaryColor, localLightColor, localGlowIntensity);
                 var playerPosition = localPlayer.transform.position;
+                var playerRotation = localPlayer.transform.rotation;
                 var velocity = localPlayer.rb != null ? localPlayer.rb.velocity : Vector3.zero;
+                bool platformer = PlatformerSync.TryDescribe(out var bodyPosition, out var bodyRotation, out var bodyVelocity, out var bodyFlags);
+                if (platformer) { playerPosition = bodyPosition; playerRotation = bodyRotation; velocity = bodyVelocity; }
                 var positionSampleTime = Time.unscaledTime;
                 if (hasPreviousNetworkPlayerPosition)
                 {
@@ -315,108 +398,187 @@ namespace ULTRAKILL.Bloodlink.Core
                 if (localPlayer.sliding) movementFlags |= 2;
                 if (localPlayer.dead) movementFlags |= 4;
                 if (localPlayer.gc != null && localPlayer.gc.onGround) movementFlags |= 8;
-                var slot = localGun != null ? WeaponInventoryPolicy.ToNetworkSlot(localGun.currentSlotIndex) : (byte)1;
-                var variation = localGun != null ? (byte)Mathf.Clamp(localGun.currentVariationIndex, 0, 255) : (byte)0;
-                var viewRotation = localPlayer.cc != null && localPlayer.cc.cam != null ? localPlayer.cc.cam.transform.rotation : localPlayer.transform.rotation;
-                var weaponName = localGun != null && localGun.currentWeapon != null ? localGun.currentWeapon.name : string.Empty;
+                if (localPlayer.gameObject.layer == 15) movementFlags |= PlayerMovementFlags.Untouchable;
+                if (platformer) movementFlags = bodyFlags;
+                var slot = platformer ? (byte)0 : localGun != null ? WeaponInventoryPolicy.ToNetworkSlot(localGun.currentSlotIndex) : (byte)1;
+                var variation = NativeWeapon.CurrentVariation(localGun);
+                var viewRotation = platformer ? bodyRotation : localPlayer.cc != null && localPlayer.cc.cam != null ? localPlayer.cc.cam.transform.rotation : localPlayer.transform.rotation;
+                DescribeHeldWeapon();
                 // The first-person viewmodel animator is not the V1 body locomotion
                 // animator. Do not force its idle state onto remote body controllers.
-                var weaponIdentity = localGun != null && localGun.currentWeapon != null ? localGun.currentWeapon.GetComponent<WeaponIdentifier>() : null;
-                network.Update(Time.unscaledDeltaTime, playerPosition, localPlayer.transform.rotation, velocity, movementFlags, slot, variation, localPlayer.hp, viewRotation, weaponName, CaptureWeaponInventoryMask(), true, 0, 0f, weaponIdentity != null && weaponIdentity.alternateVersion);
+                using (PerformanceTrace.Measure(PerformanceStage.Transport)) network.Update(Time.unscaledDeltaTime, playerPosition, playerRotation, velocity, movementFlags, slot, variation, localPlayer.hp, viewRotation, heldWeaponName, heldWeaponMask, true, 0, 0f, heldWeaponAlternate);
             }
             else
             {
                 UpdateAppearanceConfig();
                 network.SetLocalAppearance(localPrimaryColor, localSecondaryColor, localLightColor, localGlowIntensity);
-                network.Update(Time.unscaledDeltaTime, Vector3.zero, Quaternion.identity, Vector3.zero, 0, 1, 0, 100,
+                using (PerformanceTrace.Measure(PerformanceStage.Transport)) network.Update(Time.unscaledDeltaTime, Vector3.zero, Quaternion.identity, Vector3.zero, 0, 1, 0, 100,
                     Quaternion.identity, string.Empty, 0, false);
+            }
+            UpdatePartyRestart();
+            CompleteDeferredCoopInput();
+            if (partyRestartInProgress)
+            {
+                SetLoadingOverlayInputState(true);
+                EnforceMultiplayerPanelInputStatePatch.Apply(GameStateManager.Instance);
+                UpdateNativeReadiness();
+                return;
             }
             ApplyLocalPositionCorrection();
             SceneLoadPatch.Update();
-            UpdateAutomaticWorldResync();
-            SetLoadingOverlayInputState(SceneLoadPatch.ShowLoadingOverlay);
-            SyncRemotePlayers();
-            enemySync.Update(network, Time.unscaledDeltaTime);
-            EnemyMeleeSync.Update(network);
-            if (network.IsConnected && Time.unscaledTime >= nextSyncDiagnosticsAt)
-            {
-                nextSyncDiagnosticsAt = Time.unscaledTime + 5f;
-                Logger.LogInfo(enemySync.GetDiagnostics() + " " + worldObjectSync.Diagnostics + " " + sceneObjectStateSync.Diagnostics + " " + ItemSync.Diagnostics + " " + EnemyMeleeSync.Diagnostics + ", outgoingHits=" + pendingDamage.Count);
-            }
-            enemyProjectileSync.Update(network, Time.unscaledDeltaTime);
-            doorStateSync.Update(network, Time.unscaledDeltaTime);
-            worldObjectSync.Update(network, Time.unscaledDeltaTime);
-            sceneObjectStateSync.Update(network);
-            ItemSync.Update(network);
-            LevelProgressionCoordinator.Update();
-            CheckpointCoordinator.Update();
-            weaponPickupSync.Update(network);
-            RetrySecretBonusPickups();
-            FlushPendingDamage();
-            spectator.Update(localPlayer, network);
-            if (spectator.ConsumeRespawnRequest()) RequestSpectatorRespawn();
-            if (!network.IsHost && network.IsConnected && pendingLocalVitals != null && localPlayer != null)
-            {
-                var pending = pendingLocalVitals;
-                pendingLocalVitals = null;
-                ApplyAuthoritativePlayerVitals(pending);
-            }
-            UpdateTeamMarkers();
-            UpdateTeamWipe();
+            LevelExitCoordinator.Update(this);
+            if (frameSteps == null) frameSteps = BuildFrameSteps();
+            for (int i = 0; i < frameSteps.Length; i++) frameSteps[i].Run(reportFrameStep);
             if (loadingOverlayInputActive && Input.GetKeyDown(KeyCode.Escape)) ExitReadinessScreen();
             if (Input.GetKeyDown(menuKeyConfig.Value)) ToggleMenuPanel();
             if (showPanel || loadingOverlayInputActive)
             {
                 EnforceMultiplayerPanelInputStatePatch.Apply(GameStateManager.Instance);
             }
-            BroadcastAuthoritativeSceneState();
             EnsureMainMenuButton();
+        }
+
+        // Name, variant and carried weapons of the local player. Read again when
+        // the weapon in hand changes and once a second for pickups, not per frame.
+        private GameObject heldWeapon;
+        private string heldWeaponName = string.Empty;
+        private bool heldWeaponAlternate;
+        private ulong heldWeaponMask;
+        private float nextWeaponMask;
+        private void DescribeHeldWeapon()
+        {
+            var weapon = localGun != null ? localGun.currentWeapon : null;
+            if (!network.IsRunning) { heldWeapon = null; return; }
+            if (weapon != heldWeapon || weapon == null)
+            {
+                heldWeapon = weapon; nextWeaponMask = 0f;
+                heldWeaponName = weapon != null ? weapon.name : string.Empty;
+                heldWeaponAlternate = weapon != null && weapon.TryGetComponent<WeaponIdentifier>(out var identity) && identity.alternateVersion;
+            }
+            if (Time.unscaledTime < nextWeaponMask) return;
+            nextWeaponMask = Time.unscaledTime + .5f;
+            heldWeaponMask = NativeWeapon.InventoryMask(localGun);
+        }
+
+        private FrameStep[] frameSteps;
+        private Action<string> reportFrameStep;
+        // Order matters: discovery first, then authority (arenas, enemies), then the
+        // world, then what reacts to it.
+        private FrameStep[] BuildFrameSteps()
+        {
+            reportFrameStep = message => Logger.LogError(message);
+            FrameStep Step(string name, PerformanceStage stage, Action run) => new FrameStep(name, stage, run);
+            return new[]
+            {
+                Step("scene index", PerformanceStage.SceneIndex, () => { if (network.IsConnected && network.Players.Count > 1) SceneIndex.Tick(); }),
+                Step("asset catalog", PerformanceStage.World, () => { if (network.IsConnected) AssetCatalog.Tick(); }),
+                Step("waves", PerformanceStage.Arenas, () => WaveIntegrityVerifier.Update(this)),
+                Step("arenas", PerformanceStage.Arenas, ArenaIntegrityMonitor.Update),
+                Step("resync", PerformanceStage.World, UpdateAutomaticWorldResync),
+                Step("readiness", PerformanceStage.Hud, () => { SetLoadingOverlayInputState(SceneLoadPatch.ShowReadinessUi); UpdateNativeReadiness(); }),
+                Step("remote players", PerformanceStage.RemotePlayers, SyncRemotePlayers),
+                Step("enemies", PerformanceStage.Enemies, () => enemySync.Update(network, Time.unscaledDeltaTime)),
+                Step("enemy melee", PerformanceStage.Enemies, () => EnemyMeleeSync.Update(network)),
+                Step("diagnostics", PerformanceStage.World, ReportSyncDiagnostics),
+                Step("enemy projectiles", PerformanceStage.Projectiles, () => enemyProjectileSync.Update(network, Time.unscaledDeltaTime)),
+                Step("enemy explosions", PerformanceStage.Projectiles, () => enemyExplosionSync.Update(network)),
+                Step("attack effects", PerformanceStage.Projectiles, FraudAttackSync.Update),
+                Step("player projectiles", PerformanceStage.Projectiles, PlayerProjectileSync.Update),
+                Step("sprayed projectiles", PerformanceStage.Projectiles, SprayProjectileSync.Update),
+                Step("enemy nails", PerformanceStage.Projectiles, EnemyNailSync.Update),
+                Step("fire", PerformanceStage.Projectiles, FireSync.Update),
+                Step("minigames", PerformanceStage.World, MinigameSync.Update),
+                Step("splashes", PerformanceStage.World, PlayerSplashes.Update),
+                Step("doors", PerformanceStage.Doors, () => doorStateSync.Update(network, Time.unscaledDeltaTime)),
+                Step("breakables", PerformanceStage.WorldObjects, () => worldObjectSync.Update(network, Time.unscaledDeltaTime)),
+                Step("scene objects", PerformanceStage.SceneObjects, () => sceneObjectStateSync.Update(network)),
+                Step("out of world", PerformanceStage.World, OutOfWorldGuard.Update),
+                Step("items", PerformanceStage.Items, () => ItemSync.Update(network)),
+                Step("progression", PerformanceStage.World, LevelProgressionCoordinator.Update),
+                Step("mechanisms", PerformanceStage.Mechanisms, () => NativeMechanisms.Update(network)),
+                Step("fraud TV", PerformanceStage.World, FraudTvPassage.Update),
+                Step("trams", PerformanceStage.World, TramSync.Update),
+                Step("puzzles", PerformanceStage.World, SharedPuzzleSync.Update),
+                Step("blood fillers", PerformanceStage.World, BloodFillerSync.Update),
+                Step("coin mechanisms", PerformanceStage.World, CoinMechanismSync.Update),
+                Step("prime attacks", PerformanceStage.World, PrimeAttackEffectSync.Update),
+                Step("shockwaves", PerformanceStage.World, PhysicalShockwaveSync.Update),
+                Step("world mechanisms", PerformanceStage.World, WorldMechanismSync.Update),
+                Step("rooms", PerformanceStage.World, RoomStreaming.Update),
+                Step("checkpoints", PerformanceStage.World, CheckpointCoordinator.Update),
+                Step("weapon pickups", PerformanceStage.World, () => weaponPickupSync.Update(network)),
+                Step("cyber grind", PerformanceStage.World, () => CyberGrindSync.Update(network)),
+                Step("V2 chase exit", PerformanceStage.World, V2ChaseExitRelay.Update),
+                Step("secret bonuses", PerformanceStage.World, () => { RetrySecretBonusPickups(); RetryClientSecretBonusRequest(); }),
+                Step("secret missions", PerformanceStage.World, () => SecretMissionSync.Update(this)),
+                Step("damage queue", PerformanceStage.World, FlushPendingDamage),
+                Step("vitals queue", PerformanceStage.World, () => FlushLocalVitals(false)),
+                Step("spectator", PerformanceStage.World, () => { spectator.Update(localPlayer, network); if (spectator.ConsumeRespawnRequest()) RequestSpectatorRespawn(); }),
+                Step("vitals", PerformanceStage.World, ApplyPendingLocalVitals),
+                Step("team markers", PerformanceStage.World, UpdateTeamMarkers),
+                Step("party wipe", PerformanceStage.World, UpdateTeamWipe),
+                Step("join snapshots", PerformanceStage.Transport, PumpWorldResyncs),
+                Step("scene state", PerformanceStage.World, BroadcastAuthoritativeSceneState)
+            };
+        }
+
+        private void ApplyPendingLocalVitals()
+        {
+            if (network.IsHost || !network.IsConnected || pendingLocalVitals == null || localPlayer == null) return;
+            var pending = pendingLocalVitals;
+            pendingLocalVitals = null;
+            ApplyAuthoritativePlayerVitals(pending);
+        }
+
+        private void ReportSyncDiagnostics()
+        {
+            if (!network.IsConnected || Time.unscaledTime < nextSyncDiagnosticsAt) return;
+            nextSyncDiagnosticsAt = Time.unscaledTime + 5f;
+            var load = PerformanceTrace.Enabled ? SceneLoadReport.Describe(PerformanceTrace.FixedStepMilliseconds) : null;
+            var performance = PerformanceTrace.TakeReport();
+            // SceneScan = native FindObjectsByType passes (nested in the stage that
+            // asked); SceneIndex replaces them once a level has been walked once.
+            if (performance.Length > 0) Logger.LogInfo(performance + " deferredScans=" + SceneQuery.TakeDeferredScans());
+            if (load != null) Logger.LogInfo(load);
+            Logger.LogInfo(enemySync.GetDiagnostics() + " " + worldObjectSync.Diagnostics + " " + sceneObjectStateSync.Diagnostics + " " + RoomStreaming.Diagnostics + " " + ItemSync.Diagnostics + " " + EnemyMeleeSync.Diagnostics + ", " + ArenaIntegrityMonitor.Diagnostics + ", outgoingHits=" + pendingDamage.Count + ", " + DamageRequestAuthority.TakeDiagnostics() + ", " + ReplicationManifest.Summary());
         }
 
         private void ToggleMenuPanel()
         {
             SetPanelVisible(!showPanel);
-            if (showPanel) panelContentScroll = Vector2.zero;
             Logger.LogInfo(showPanel ? "Bloodlink panel opened." : "Bloodlink panel closed.");
         }
 
         private void SetPanelVisible(bool visible)
         {
+            bool closing=showPanel&&!visible;
+            if (!visible) voiceRebinding = chatRebinding = false;
+            if(closing)bloodlinkEscapeConsumedFrame=Time.frameCount;
+            if(visible&&chatTyping){CloseChatInput();chatDraft="";}
             if (visible && !showPanel)
             {
-                previousCursorLockState = Cursor.lockState;
-                previousCursorVisible = Cursor.visible;
+                previousCursorLockState = loadingOverlayInputActive && overlayCursorCaptured ? overlayPreviousCursorLockState : Cursor.lockState;
+                previousCursorVisible = loadingOverlayInputActive && overlayCursorCaptured ? overlayPreviousCursorVisible : Cursor.visible;
                 panelCursorCaptured = true;
                 var currentStateManager = GameStateManager.Instance;
                 if (currentStateManager != null)
                 {
-                    previousPlayerInputLocked = currentStateManager.PlayerInputLocked;
-                    previousCameraLocked = currentStateManager.CameraLocked;
-                    previousGameCursorLocked = currentStateManager.CursorLocked;
+                    previousPlayerInputLocked = loadingOverlayInputActive && overlayStateCaptured ? overlayPreviousPlayerInputLocked : currentStateManager.PlayerInputLocked;
+                    previousCameraLocked = loadingOverlayInputActive && overlayStateCaptured ? overlayPreviousCameraLocked : currentStateManager.CameraLocked;
+                    previousGameCursorLocked = loadingOverlayInputActive && overlayStateCaptured ? overlayPreviousGameCursorLocked : currentStateManager.CursorLocked;
                     panelStateCaptured = true;
                 }
             }
             showPanel = visible;
+            SetNativeTerminalVisible(visible);
             var gameStateManager = GameStateManager.Instance;
-            if (gameStateManager != null && visible)
-            {
-                if (!gameStateManager.IsStateActive(MultiplayerPanelStateKey))
-                {
-                    gameStateManager.RegisterState(new GameState(MultiplayerPanelStateKey, gameObject)
-                    {
-                        priority = int.MaxValue,
-                        cursorLock = LockMode.Unlock,
-                        cameraInputLock = LockMode.Lock,
-                        playerInputLock = LockMode.Lock
-                    });
-                }
-            }
-            else if (gameStateManager != null && gameStateManager.IsStateActive(MultiplayerPanelStateKey))
-            {
+            // Bloodlink input ownership is expressed by the getter patches and
+            // action maps. Never register a native pause/lock state for this panel.
+            if (!visible && gameStateManager != null && gameStateManager.IsStateActive(MultiplayerPanelStateKey))
                 gameStateManager.PopState(MultiplayerPanelStateKey);
-            }
             if (visible)
             {
+                EnforceMultiplayerPanelInputStatePatch.Apply(gameStateManager);
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
             }
@@ -425,11 +587,12 @@ namespace ULTRAKILL.Bloodlink.Core
                 if (panelStateCaptured && gameStateManager != null)
                     EnforceMultiplayerPanelInputStatePatch.Restore(gameStateManager, previousPlayerInputLocked,
                         previousCameraLocked, previousGameCursorLocked);
-                Cursor.lockState = previousCursorLockState;
-                Cursor.visible = previousCursorVisible;
+                Cursor.lockState = loadingOverlayInputActive ? CursorLockMode.None : previousCursorLockState;
+                Cursor.visible = loadingOverlayInputActive || previousCursorVisible;
                 panelCursorCaptured = false;
                 panelStateCaptured = false;
             }
+            if(closing)RequestGameplayInputRestore();
         }
 
         private void SetLoadingOverlayInputState(bool active)
@@ -442,23 +605,15 @@ namespace ULTRAKILL.Bloodlink.Core
             var manager = GameStateManager.Instance;
             if (active)
             {
-                overlayPreviousCursorLockState = Cursor.lockState;
-                overlayPreviousCursorVisible = Cursor.visible;
+                overlayPreviousCursorLockState = showPanel && panelCursorCaptured ? previousCursorLockState : Cursor.lockState;
+                overlayPreviousCursorVisible = showPanel && panelCursorCaptured ? previousCursorVisible : Cursor.visible;
                 overlayCursorCaptured = true;
                 if (manager != null)
                 {
-                    overlayPreviousPlayerInputLocked = manager.PlayerInputLocked;
-                    overlayPreviousCameraLocked = manager.CameraLocked;
-                    overlayPreviousGameCursorLocked = manager.CursorLocked;
+                    overlayPreviousPlayerInputLocked = showPanel && panelStateCaptured ? previousPlayerInputLocked : manager.PlayerInputLocked;
+                    overlayPreviousCameraLocked = showPanel && panelStateCaptured ? previousCameraLocked : manager.CameraLocked;
+                    overlayPreviousGameCursorLocked = showPanel && panelStateCaptured ? previousGameCursorLocked : manager.CursorLocked;
                     overlayStateCaptured = true;
-                    if (!manager.IsStateActive(LevelOverlayStateKey))
-                        manager.RegisterState(new GameState(LevelOverlayStateKey, gameObject)
-                        {
-                            priority = int.MaxValue,
-                            cursorLock = LockMode.Unlock,
-                            cameraInputLock = LockMode.Lock,
-                            playerInputLock = LockMode.Lock
-                        });
                 }
                 loadingOverlayInputActive = true;
                 EnforceMultiplayerPanelInputStatePatch.Apply(manager);
@@ -466,6 +621,8 @@ namespace ULTRAKILL.Bloodlink.Core
             }
 
             loadingOverlayInputActive = false;
+            bloodlinkEscapeConsumedFrame=Time.frameCount;
+            RequestGameplayInputRestore();
             if (manager != null && manager.IsStateActive(LevelOverlayStateKey)) manager.PopState(LevelOverlayStateKey);
             if (overlayStateCaptured && manager != null)
                 EnforceMultiplayerPanelInputStatePatch.Restore(manager, overlayPreviousPlayerInputLocked,
@@ -492,9 +649,15 @@ namespace ULTRAKILL.Bloodlink.Core
             if (Time.unscaledTime < nextMainMenuAttachAttempt) return;
             nextMainMenuAttachAttempt = Time.unscaledTime + 0.5f;
             var sceneName = SceneManager.GetActiveScene().name;
-            var menu = FindObjectOfType<MainMenuAgony>();
             var options = MonoSingleton<OptionsManager>.Instance;
             var optionsMenu = options != null && options.mainMenu;
+            if (!optionsMenu && sceneName.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) < 0 &&
+                !string.Equals(sceneName, "Bootstrap", StringComparison.OrdinalIgnoreCase))
+            {
+                mainMenuVisible = false;
+                return;
+            }
+            var menu = FindObjectOfType<MainMenuAgony>();
             mainMenuVisible = menu != null || optionsMenu ||
                 string.Equals(sceneName, "Main Menu", StringComparison.OrdinalIgnoreCase);
             if (!loggedMenuProbe)
@@ -506,12 +669,19 @@ namespace ULTRAKILL.Bloodlink.Core
             if (!mainMenuVisible || menu == null) return;
             if (menu.GetComponent<MainMenuMultiplayerButton>() != null) return;
             menu.gameObject.AddComponent<MainMenuMultiplayerButton>();
-            LogMainMenuInjected();
         }
 
         private void LateUpdate()
         {
+            if (replayActive || replayLoading) { UpdateReplay(); UpdateNativeInfoHud(); UpdateOverlayHud(); HideChat(); return; }
+            RepairGameplayInputAfterMenu();
             spectator.LateUpdate(localPlayer, network);
+            enemySync.LateUpdatePresentation(network);
+            SpawnedSoundSync.Flush();
+            using (PerformanceTrace.Measure(PerformanceStage.Replay)) UpdateReplay();
+            TickCinemaCamera();
+            using (PerformanceTrace.Measure(PerformanceStage.Hud)) { UpdateNativeInfoHud(); UpdateOverlayHud(); UpdateChatHud(); }
+            PerformanceTrace.FrameEnds();
         }
 
         internal bool TryGetSpectatorPose(uint playerId, out Vector3 position)
@@ -523,28 +693,13 @@ namespace ULTRAKILL.Bloodlink.Core
             return snapshot != null;
         }
 
-        private ulong CaptureWeaponInventoryMask()
-        {
-            if (localGun == null || localGun.slots == null) return 0;
-            ulong mask = 0;
-            var slotCount = Math.Min(WeaponInventoryPolicy.Slots, localGun.slots.Count);
-            for (var slotIndex = 0; slotIndex < slotCount; slotIndex++)
-            {
-                var slot = localGun.slots[slotIndex];
-                if (slot == null) continue;
-                var variationCount = Math.Min(WeaponInventoryPolicy.VariationsPerSlot, slot.Count);
-                for (var variation = 0; variation < variationCount; variation++)
-                {
-                    if (slot[variation] != null)
-                        mask = WeaponInventoryPolicy.Add(mask, (byte)(slotIndex + 1), (byte)variation);
-                }
-            }
-            return mask;
-        }
-
         private void OnLocalPositionReconciled(PlayerSnapshot authoritative, Vector3 correction)
         {
-            if (network.IsHost || authoritative == null || !network.SceneSnapshotSyncReady) return;
+            if (network.IsHost || authoritative == null || !network.SceneSnapshotSyncReady || PlatformerSync.Active) return;
+            // A portal/scripted teleport just moved the local player. Snapshots
+            // captured before the traversal still describe the old room; do not
+            // pull the player back through the doorway while the claim catches up.
+            if (NativeTraversalAuthority.LocalTraversalActive) { pendingLocalPositionCorrection = Vector3.zero; return; }
             if (!PlayerPositionCorrectionPolicy.ShouldCorrect(correction.sqrMagnitude)) return;
             var accumulated = correction;
             var maximumSquared = NetworkService.MaximumLocalPositionCorrection * NetworkService.MaximumLocalPositionCorrection;
@@ -589,31 +744,28 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void UpdateTeamWipe()
         {
-            if (!network.IsHost || !network.IsConnected || localPlayer == null || !localPlayer.dead)
-            {
-                teamWipeTimer = 0f;
-                if (localPlayer != null && !localPlayer.dead) restartRequested = false;
-                return;
-            }
-            if (restartRequested || network.Players.Count == 0) return;
-            var everyoneDead = network.Players.Values.All(player => (player.MovementFlags & 4) != 0);
-            if (!everyoneDead)
-            {
-                teamWipeTimer = 0f;
-                return;
-            }
+            if (!network.IsHost || !network.IsConnected || localPlayer == null || !localPlayer.dead || partyRestartInProgress || partyReloadFromStart)
+            { teamWipeTimer = 0f; return; }
+            int alive = network.Players.Values.Count(player => player == null || (player.Health > 0 && (player.MovementFlags & 4) == 0));
+            bool fresh = network.Players.Keys.All(id => id == network.LocalPlayerId || network.HasFreshPlayerSnapshot(id, 3f));
+            if (!CoopDeathPolicy.CanTeamWipe(SelectedGameMode, network.Players.Count, alive, fresh,
+                SceneLoadPatch.IsTransitionInProgress || !network.SceneSnapshotSyncReady || !string.IsNullOrEmpty(SceneHelper.PendingScene) || LevelExitCoordinator.IsExiting))
+            { teamWipeTimer = 0f; return; }
             teamWipeTimer += Time.unscaledDeltaTime;
-            if (teamWipeTimer < 2.5f || string.IsNullOrEmpty(SceneHelper.CurrentScene)) return;
-            restartRequested = true;
-            Logger.LogInfo("All connected players are dead; reviving the party without rebuilding the level.");
-            RequestSpectatorRespawn();
-            foreach (var player in network.Players.Values.ToArray())
-                if (player.PlayerId != network.LocalPlayerId && (player.MovementFlags & 4) != 0)
-                    network.SetAuthoritativePlayerVitals(player.PlayerId, network.MaximumPlayerHealth, false);
+            if (teamWipeTimer >= 1f && !restartRequested && !string.IsNullOrEmpty(SceneHelper.CurrentScene))
+            { restartRequested = true; try { BeginNormalPartyRestart(); } catch (Exception error) { FailPartyRestart(error.Message); } }
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
+            if (mode == LoadSceneMode.Single && network.IsConnected) AssetCatalog.BeginLevel();
+            if (mode == LoadSceneMode.Single)
+            {
+                CyberGrindSync.Reset(); EndCinemaCamera();
+                cheatNoclip.Clear(); cheatFly.Clear(); localNoclipCheat = localFlyCheat = false;
+                if (cheatGod.Count > 0) MarkSlashCheated();
+                ResetSharedWorld();
+            }
             SceneObjectIdentity.PrimeScene(scene);
             weaponPickupSync.CaptureScene();
             if (mode == LoadSceneMode.Single)
@@ -622,9 +774,14 @@ namespace ULTRAKILL.Bloodlink.Core
             pendingLocalVitals = null;
             if (scene.name == "DontDestroyOnLoad" || (scene.name == lastSceneName && mode != LoadSceneMode.Single)) return;
             if (mode != LoadSceneMode.Single) return;
+            MuseumChessSession.Reset();
             EncounterRecovery.Reset();
+            LevelExitCoordinator.Reset();
+            WaveIntegrityVerifier.Reset();
+            SceneChangeAuthority.Reset();
             automaticWorldResyncStarted = false;
             automaticResyncsRemaining = 0;
+            ClearNextDestination();
             hasLastSafePlayerPosition = false;
             lastSafeSceneName = null;
             fallRecoveryStartedAt = -1f;
@@ -632,6 +789,7 @@ namespace ULTRAKILL.Bloodlink.Core
             worldObjectSync.Reset();
             sceneObjectStateSync.OnSceneChanged();
             ItemSync.Reset();
+            NativeMechanisms.Reset();
             LevelProgressionCoordinator.OnSceneChanged();
             pendingSceneVitalsReset = network.IsHost && network.IsConnected;
             lastSceneName = scene.name;
@@ -648,6 +806,8 @@ namespace ULTRAKILL.Bloodlink.Core
             doorStateSync.ResetForScene();
             collectedSecretBonuses.Clear();
             pendingSecretBonusRelays.Clear();
+            pendingClientSecretBonus = null; pendingClientSecretBonusKey = "";
+            SecretMissionSync.Reset();
             playerVisualTemplate = null;
             nextPlayerVisualTemplateSearchAt = 0f;
             ClearRemotePlayers();
@@ -656,6 +816,7 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void OnSceneUnloaded(Scene scene)
         {
+            if (showPanel && scene.handle == terminalMenuSceneHandle) SetPanelVisible(false);
             if (!network.IsConnected || scene.name == "DontDestroyOnLoad") return;
             TriggerGlitchEffect(0.28f);
             // Keep the last valid room anchor through unload callbacks. A streamed
@@ -665,8 +826,10 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void UpdateFallRecovery()
         {
-            if (!network.IsConnected || localPlayer == null || localPlayer.dead ||
-                !string.IsNullOrEmpty(SceneHelper.PendingScene))
+            if (HasSlashTraversal(network.LocalPlayerId) || PlatformerSync.Active) { fallRecoveryStartedAt = -1f; return; }
+            if (!network.IsConnected || localPlayer == null || !EncounterRecoveryPolicy.CanRecover(!localPlayer.dead,
+                localPlayer.levelOver, LevelExitCoordinator.IsExiting, SceneLoadPatch.IsTransitionInProgress,
+                network.SceneSnapshotSyncReady) || !string.IsNullOrEmpty(SceneHelper.PendingScene))
             {
                 fallRecoveryStartedAt = -1f;
                 return;
@@ -683,13 +846,32 @@ namespace ULTRAKILL.Bloodlink.Core
                 fallRecoveryStartedAt = -1f;
             }
 
+            if (NativeTraversalAuthority.LocalTraversalActive || NativeTraversalAuthority.ApproachingExit(position) ||
+                EncounterRecovery.IsScriptedV2Traversal())
+            { fallRecoveryStartedAt = -1f; return; }
+            var outsideEncounter = EncounterRecovery.IsOutsideEncounter;
+            if (outsideEncounter)
+            {
+                if (fallRecoveryStartedAt < 0f) fallRecoveryStartedAt = Time.unscaledTime;
+                if (Time.unscaledTime - fallRecoveryStartedAt < 0.75f) return;
+                Vector3 arenaSpawn;
+                if (EncounterRecovery.TryGetSpawn(this, out arenaSpawn))
+                {
+                    EncounterRecovery.NoteLocalRecovery(this);
+                    RecoverLocalPlayer(arenaSpawn, localPlayer.transform.rotation, "left the active encounter");
+                    return;
+                }
+            }
             var grounded = localPlayer.gc != null && localPlayer.gc.onGround;
             if (grounded)
             {
-                lastSafePlayerPosition = position;
-                lastSafePlayerRotation = localPlayer.transform.rotation;
-                lastSafePlayerAt = Time.unscaledTime;
-                hasLastSafePlayerPosition = true;
+                if (!outsideEncounter)
+                {
+                    lastSafePlayerPosition = position;
+                    lastSafePlayerRotation = localPlayer.transform.rotation;
+                    lastSafePlayerAt = Time.unscaledTime;
+                    hasLastSafePlayerPosition = true;
+                }
                 fallRecoveryStartedAt = -1f;
                 return;
             }
@@ -713,10 +895,16 @@ namespace ULTRAKILL.Bloodlink.Core
             if (fallRecoveryStartedAt < 0f) fallRecoveryStartedAt = Time.unscaledTime;
             var fallingFast = localPlayer.rb == null || localPlayer.rb.velocity.y < -3f;
             if (!outOfBoundsLaunch && (!fallingFast || Time.unscaledTime - fallRecoveryStartedAt < 0.18f)) return;
+            // A long whiplash/dash or a Fraud portal hop over a void is >150 m with
+            // no floor for a moment. Recovering on the first such frame pulled the
+            // player back mid-traversal; require the void to persist.
+            if (outOfBoundsLaunch && !belowSafeRoom && Time.unscaledTime - fallRecoveryStartedAt < 0.75f) return;
 
             var destination = lastSafePlayerPosition;
             var rotation = lastSafePlayerRotation;
-            if (Time.unscaledTime - lastSafePlayerAt > 45f)
+            Vector3 encounterSpawn;
+            if (outsideEncounter && EncounterRecovery.TryGetSpawn(this, out encounterSpawn)) destination = encounterSpawn;
+            if (!outsideEncounter && Time.unscaledTime - lastSafePlayerAt > 45f)
             {
                 var checkpoint = CheckpointCoordinator.GetCurrentCheckpoint(SceneHelper.CurrentScene);
                 if (checkpoint != null)
@@ -751,6 +939,8 @@ namespace ULTRAKILL.Bloodlink.Core
                 if (!found) return;
             }
             position = standing;
+            if (network.IsHost) network.AllowPlayerReposition(network.LocalPlayerId);
+            network.ResetLocalPrediction();
             if (localPlayer.rb != null)
             {
                 localPlayer.rb.velocity = Vector3.zero;
@@ -771,7 +961,7 @@ namespace ULTRAKILL.Bloodlink.Core
             lastSafeSceneName = SceneManager.GetActiveScene().name;
             fallRecoveryStartedAt = -1f;
             TriggerGlitchEffect(0.24f);
-            Logger.LogWarning("Recovered local player to the last safe room position: " + reason + ".");
+            Logger.LogInfo("Recovered local player to the last safe room position: " + reason + ".");
         }
 
         private void TriggerGlitchEffect(float duration)
@@ -780,76 +970,35 @@ namespace ULTRAKILL.Bloodlink.Core
             unchecked { glitchEffectSeed = glitchEffectSeed * 1664525u + 1013904223u; }
         }
 
-        private void DrawGlitchEffect()
-        {
-            if (Time.unscaledTime >= glitchEffectUntil || Screen.width <= 0 || Screen.height <= 0) return;
-            var prior = GUI.color;
-            var remaining = Mathf.Clamp01((glitchEffectUntil - Time.unscaledTime) / 0.28f);
-            GUI.color = new Color(0.02f, 0.04f, 0.08f, 0.16f * remaining);
-            GUI.DrawTexture(new Rect(0f, 0f, Screen.width, Screen.height), Texture2D.whiteTexture);
-            for (var i = 0; i < 9; i++)
-            {
-                var phase = Time.unscaledTime * (31f + i * 7f) + (glitchEffectSeed % 997u) * 0.01f + i * 43.7f;
-                var y = Mathf.Repeat(Mathf.Sin(phase) * 0.5f + 0.5f + i * 0.137f, 1f) * Screen.height;
-                var height = 1f + Mathf.Repeat(phase * 3.1f, 5f);
-                GUI.color = i % 2 == 0
-                    ? new Color(0.3f, 0.92f, 1f, 0.25f * remaining)
-                    : new Color(1f, 0.18f, 0.28f, 0.2f * remaining);
-                var shift = Mathf.Sin(phase * 1.7f) * 24f;
-                GUI.DrawTexture(new Rect(shift, y, Screen.width * 0.42f, height), Texture2D.whiteTexture);
-                GUI.DrawTexture(new Rect(Screen.width * 0.56f - shift, y + 2f, Screen.width * 0.38f, 1f), Texture2D.whiteTexture);
-            }
-            GUI.color = prior;
-        }
-
         internal void RelocateLocalPlayerIntoArena(ActivateArena arena)
         {
             if (!network.IsConnected || arena == null) return;
             EncounterRecovery.Capture(arena, this);
-            if (localPlayer == null || localPlayer.dead) return;
-            var triggers = new HashSet<Collider>();
-            foreach (var collider in arena.GetComponentsInParent<Collider>(true)) if (collider != null) triggers.Add(collider);
-            foreach (var collider in arena.GetComponentsInChildren<Collider>(true)) if (collider != null) triggers.Add(collider);
-            var position = localPlayer.transform.position;
-            var foundTrigger = false;
-            var inside = false;
-            Collider chosen = null;
-            var chosenVolume = float.PositiveInfinity;
-            foreach (var collider in triggers)
-            {
-                if (collider == null || !collider.enabled || !collider.isTrigger || !collider.gameObject.activeInHierarchy) continue;
-                foundTrigger = true;
-                var closest = collider.ClosestPoint(position);
-                if ((closest - position).sqrMagnitude <= 0.25f) { inside = true; break; }
-                var bounds = collider.bounds;
-                var volume = bounds.size.x * bounds.size.y * bounds.size.z;
-                if (volume > 0f && volume < chosenVolume) { chosenVolume = volume; chosen = collider; }
-            }
-            if (inside || (!foundTrigger && (position - arena.transform.position).sqrMagnitude <= 100f * 100f)) return;
+            EncounterRecovery.VerifyLocalPlayer(this);
+        }
 
-            if (chosen == null) return;
-            // Prefer a teammate who has actually entered the encounter. Trigger
-            // bounds can extend above the roof; their center is not a spawn point.
-            foreach (var teammate in network.Players.Values)
-            {
-                if (teammate.PlayerId == network.LocalPlayerId || (teammate.MovementFlags & 4) != 0 ||
-                    !network.HasFreshPlayerSnapshot(teammate.PlayerId, 2f) ||
-                    (chosen.ClosestPoint(teammate.Position) - teammate.Position).sqrMagnitude > 40f * 40f) continue;
-                foreach (var offset in new[] { Vector3.right * 2f, Vector3.left * 2f, Vector3.forward * 2f, Vector3.back * 2f })
-                {
-                    Vector3 destination;
-                    if (TryFindStandingPosition(teammate.Position + offset, out destination))
-                    { RecoverLocalPlayer(destination, Quaternion.Euler(0f, localPlayer.transform.eulerAngles.y, 0f), "entering the active arena"); return; }
-                }
-            }
-            var edge = chosen.ClosestPoint(position);
-            var inward = chosen.bounds.center - edge;
-            inward.y = 0f;
-            var candidate = edge + inward.normalized * 3f;
-            candidate.y = position.y;
-            Vector3 safe;
-            if (TryFindStandingPosition(candidate, out safe) && chosen.bounds.Contains(safe))
-                RecoverLocalPlayer(safe, Quaternion.Euler(0f, localPlayer.transform.eulerAngles.y, 0f), "entering the active arena");
+        internal void RecoverToEncounterPosition(Vector3 destination)
+        {
+            if (localPlayer == null || localPlayer.dead || localPlayer.levelOver || LevelExitCoordinator.IsExiting ||
+                !network.SceneSnapshotSyncReady || SceneLoadPatch.IsTransitionInProgress) return;
+            if (!TryFindStandingPosition(destination, out var verified)) return;
+            AddSystemChat("encounter-recovery", "Teleporting to a safe position inside the active room.", "Teleportando para um ponto seguro dentro da sala ativa.");
+            RecoverLocalPlayer(verified, Quaternion.Euler(0f, localPlayer.transform.eulerAngles.y, 0f), "outside a locked encounter");
+        }
+
+        internal void NotifyNativeTraversal()
+        {
+            PrepareLevelExitPosition();
+            hasLastSafePlayerPosition = false;
+            fallRecoveryStartedAt = -1f;
+            if (network.IsHost) network.AllowPlayerReposition(network.LocalPlayerId);
+        }
+
+        internal void PrepareLevelExitPosition()
+        {
+            pendingLocalPositionCorrection = Vector3.zero;
+            hasPreviousNetworkPlayerPosition = false;
+            network.ResetLocalPrediction();
         }
 
         private static bool IsRecoveryFloor(RaycastHit hit)
@@ -857,7 +1006,8 @@ namespace ULTRAKILL.Bloodlink.Core
             return hit.collider != null && hit.normal.y >= 0.55f &&
                 hit.collider.GetComponentInParent<NewMovement>() == null &&
                 hit.collider.GetComponentInParent<EnemyIdentifier>() == null &&
-                hit.collider.GetComponentInParent<RemotePlayerVisual>() == null;
+                hit.collider.GetComponentInParent<RemotePlayerVisual>() == null &&
+                hit.collider.GetComponentInParent<Door>() == null;
         }
 
         internal bool TryFindStandingPosition(Vector3 near, out Vector3 destination)
@@ -892,24 +1042,56 @@ namespace ULTRAKILL.Bloodlink.Core
             return false;
         }
 
+        private readonly Dictionary<uint, RemotePlayerTargetProxy> remoteEnemyTargets = new Dictionary<uint, RemotePlayerTargetProxy>();
+        private void SyncRemoteEnemyTargets()
+        {
+            if (!network.IsHost) return;
+            foreach (var state in network.Players.Values)
+            {
+                if (state == null || state.PlayerId == network.LocalPlayerId) continue;
+                if (!remoteEnemyTargets.TryGetValue(state.PlayerId, out var proxy) || proxy == null)
+                {
+                    var target = new GameObject("Bloodlink Enemy Target " + state.PlayerId);
+                    proxy = target.AddComponent<RemotePlayerTargetProxy>();
+                    remoteEnemyTargets[state.PlayerId] = proxy;
+                }
+                proxy.SetState(state, network.HasFreshPlayerSnapshot(state.PlayerId, .75f));
+            }
+            removedRemotePlayerIds.Clear();
+            foreach (var pair in remoteEnemyTargets)
+                if (!network.Players.ContainsKey(pair.Key)) removedRemotePlayerIds.Add(pair.Key);
+            foreach (var id in removedRemotePlayerIds)
+            {
+                var proxy = remoteEnemyTargets[id];
+                if (proxy != null) { proxy.gameObject.SetActive(false); Destroy(proxy.gameObject); }
+                remoteEnemyTargets.Remove(id);
+            }
+        }
         private void SyncRemotePlayers()
         {
-            if (localPlayer == null)
+            if (localPlayer == null || !network.IsConnected || network.Players.Count <= 1)
             {
-                ClearRemotePlayers();
+                if (remoteViews.Count != 0 || pendingRemoteAnimations.Count != 0 || remoteEnemyTargets.Count != 0) ClearRemotePlayers();
                 return;
             }
-            if (playerVisualTemplate == null && Time.unscaledTime >= nextPlayerVisualTemplateSearchAt)
+            SyncRemoteEnemyTargets();
+            bool needsTemplate = false;
+            foreach (var player in network.Players.Values)
+                if (player != null && player.PlayerId != network.LocalPlayerId &&
+                    (!remoteViews.TryGetValue(player.PlayerId, out var view) || view == null)) { needsTemplate = true; break; }
+            PlayerAnimations template = null;
+            if (needsTemplate)
             {
-                playerVisualTemplate = FindObjectOfType<PlayerAnimations>();
-                nextPlayerVisualTemplateSearchAt = Time.unscaledTime + 0.5f;
-            }
-            var template = playerVisualTemplate;
-            if (!IsUsablePlayerVisualTemplate(template))
-            {
-                playerVisualTemplate = null;
-                nextPlayerVisualTemplateSearchAt = Time.unscaledTime + 0.5f;
-                template = null;
+                if (playerVisualTemplate == null && Time.unscaledTime >= nextPlayerVisualTemplateSearchAt)
+                {
+                    playerVisualTemplate = FindObjectOfType<PlayerAnimations>();
+                    nextPlayerVisualTemplateSearchAt = Time.unscaledTime + .5f;
+                }
+                if (playerVisualTemplate != null)
+                {
+                    if (IsUsablePlayerVisualTemplate(playerVisualTemplate)) template = playerVisualTemplate;
+                    else { playerVisualTemplate = null; nextPlayerVisualTemplateSearchAt = Time.unscaledTime + .5f; }
+                }
             }
             presentRemotePlayers.Clear();
             foreach (var state in network.Players.Values)
@@ -973,12 +1155,6 @@ namespace ULTRAKILL.Bloodlink.Core
                     while (queuedAnimations.Count > 0) visual.PlayPlayerAnimation(queuedAnimations.Dequeue());
                     pendingRemoteAnimations.Remove(state.PlayerId);
                 }
-                if (network.IsHost)
-                {
-                    var targetProxy = visual.GetComponent<RemotePlayerTargetProxy>();
-                    if (targetProxy == null) targetProxy = visual.gameObject.AddComponent<RemotePlayerTargetProxy>();
-                    targetProxy.SetState(state, network.HasFreshPlayerSnapshot(state.PlayerId, 0.75f));
-                }
             }
             removedRemotePlayerIds.Clear();
             foreach (var pair in remoteViews)
@@ -995,6 +1171,9 @@ namespace ULTRAKILL.Bloodlink.Core
             foreach (var view in remoteViews.Values)
                 if (view != null) Destroy(view.gameObject);
             remoteViews.Clear();
+            foreach (var proxy in remoteEnemyTargets.Values)
+                if (proxy != null) { proxy.gameObject.SetActive(false); Destroy(proxy.gameObject); }
+            remoteEnemyTargets.Clear();
             pendingRemoteAnimations.Clear();
         }
 
@@ -1025,6 +1204,29 @@ namespace ULTRAKILL.Bloodlink.Core
             nextAutomaticResyncAt = Time.unscaledTime + 0.75f;
         }
 
+        // A client respawn restores the checkpoint's room copies: scripted state the
+        // host changed after that checkpoint (4-4's broken wall after the V2 escape,
+        // opened doors, fired activators) reverts locally and the host has nothing
+        // new to send. Ask for the full world state once the rooms have settled.
+        // Each full resync makes the host serialize the whole world in one frame
+        // (150-280 ms Transport spikes on the host in 8-1, where room resets that were
+        // not this client's respawn triggered nine requests). Only this client's own
+        // respawn reverts its rooms to the checkpoint copy; ask once, after it.
+        private float lastLocalRespawnAt = -100f;
+        private void ScheduleCheckpointWorldResyncAfterRespawn()
+        {
+            // The native checkpoint restore may run before or after this point.
+            automaticResyncsRemaining = Math.Max(automaticResyncsRemaining, 1);
+            nextAutomaticResyncAt = Math.Max(nextAutomaticResyncAt, Time.unscaledTime + 2f);
+        }
+        internal void ScheduleCheckpointWorldResync()
+        {
+            if (network.IsHost || !network.IsConnected) return;
+            if (Time.unscaledTime - lastLocalRespawnAt > 5f) return;
+            automaticResyncsRemaining = Math.Max(automaticResyncsRemaining, 1);
+            nextAutomaticResyncAt = Math.Max(nextAutomaticResyncAt, Time.unscaledTime + 1.5f);
+        }
+
         private void UpdateAutomaticWorldResync()
         {
             if (automaticResyncsRemaining <= 0 || network.IsHost || !network.IsConnected ||
@@ -1039,81 +1241,27 @@ namespace ULTRAKILL.Bloodlink.Core
             else nextAutomaticResyncAt = Time.unscaledTime + 1f;
         }
 
-        private void OnGUI()
+        // Only while the native parts are missing (before the main menu has loaded once).
+        private void DrawFallbackGui()
         {
-            if (!loggedOnGui)
-            {
-                loggedOnGui = true;
-                Logger.LogInfo("OnGUI active. Scene: '" + SceneManager.GetActiveScene().name + "'.");
-            }
-            if (showPanel)
+            CaptureOverlaySkin();
+            if (replayActive || replayLoading) { DrawReplayControls(); return; }
+            if (showPanel || SceneLoadPatch.ShowReadinessUi)
             {
                 var current = Event.current;
                 if (current != null && current.type == EventType.KeyDown && current.keyCode == KeyCode.Escape)
                 {
                     current.Use();
-                    if (SceneLoadPatch.ShowLoadingOverlay)
-                    {
-                        ExitReadinessScreen();
-                    }
-                    else
-                    {
-                        SetPanelVisible(false);
-                        Logger.LogInfo("Bloodlink panel closed with Escape.");
-                    }
+                    if (SceneLoadPatch.ShowReadinessUi) ExitReadinessScreen(); else SetPanelVisible(false);
                     return;
                 }
-                DrawMultiplayerPanel();
+                if (NativeTerminalReady) return;
+                if (SceneLoadPatch.ShowReadinessUi) DrawLevelLoadingOverlay();
+                else GUI.Label(new Rect(Screen.width * 0.5f - 240f, Screen.height * 0.5f - 25f, 480f, 50f), Localize("CARREGANDO CONTROLES NATIVOS DO ULTRAKILL...  [ESC] FECHAR"));
                 ConsumePanelInputEvent();
-                DrawGlitchEffect();
                 return;
             }
-            if (network.IsRunning)
-            {
-                DrawCoopHud();
-                DrawTeammateMarkers();
-                DrawTeamMarkers();
-                if (!network.IsHost && Time.unscaledTime < clientHitFeedbackUntil && !SceneLoadPatch.ShowLoadingOverlay &&
-                    localPlayer != null && !localPlayer.dead)
-                {
-                    var previousColor = GUI.color;
-                    GUI.color = new Color(1f, 0.25f, 0.2f, 0.85f);
-                    var x = Screen.width * 0.5f;
-                    var y = Screen.height * 0.5f;
-                    GUI.DrawTexture(new Rect(x - 9f, y - 9f, 3f, 3f), Texture2D.whiteTexture);
-                    GUI.DrawTexture(new Rect(x + 6f, y - 9f, 3f, 3f), Texture2D.whiteTexture);
-                    GUI.DrawTexture(new Rect(x - 9f, y + 6f, 3f, 3f), Texture2D.whiteTexture);
-                    GUI.DrawTexture(new Rect(x + 6f, y + 6f, 3f, 3f), Texture2D.whiteTexture);
-                    GUI.color = previousColor;
-                }
-            }
-            if (SceneLoadPatch.ShowLoadingOverlay)
-            {
-                var current = Event.current;
-                if (current != null && current.type == EventType.KeyDown && current.keyCode == KeyCode.Escape)
-                {
-                    current.Use();
-                    ExitReadinessScreen();
-                    return;
-                }
-                DrawLevelLoadingOverlay();
-                ConsumePanelInputEvent();
-            }
-            if (spectator.ShowHud)
-            {
-                var hudWidth = Mathf.Min(420f, Screen.width - 32f);
-                var hudRect = new Rect((Screen.width - hudWidth) * 0.5f, Mathf.Max(8f, Screen.height - 78f), hudWidth, 40f);
-                GUI.Box(hudRect, spectator.Status);
-                var respawnRect = new Rect((Screen.width - 164f) * 0.5f, Mathf.Max(8f, Screen.height - 36f), 164f, 30f);
-                if (GUI.Button(respawnRect, "RESPAWN  [R]"))
-                {
-                    RequestSpectatorRespawn();
-                    if (Event.current != null) Event.current.Use();
-                }
-            }
-            if (mainMenuVisible) DrawMainMenuEntry();
-            else if (localPlayer != null && !network.IsRunning) DrawOfflineHud();
-            DrawGlitchEffect();
+            if (network.IsRunning) DrawBloodlinkStatusPanel();
         }
 
         private static void ConsumePanelInputEvent()
@@ -1137,73 +1285,6 @@ namespace ULTRAKILL.Bloodlink.Core
             }
         }
 
-        private void DrawMainMenuEntry()
-        {
-            EnsureMenuStyles();
-            var statusWidth = Mathf.Max(180f, Mathf.Min(540f, Screen.width - 24f));
-            var statusRect = new Rect(12f, 12f, statusWidth, 30f);
-            GUI.Box(statusRect, GUIContent.none, panelStyle);
-            GUI.Label(new Rect(22f, 17f, statusWidth - 20f, 22f), "BLOODLINK v" + PluginVersion + "  //  " + menuKeyConfig.Value + " MENU", labelStyle);
-            if (MainMenuMultiplayerButton.UiPresent) return;
-            if (!loggedMainMenuFallback)
-            {
-                loggedMainMenuFallback = true;
-                Logger.LogInfo("Main menu IMGUI entry active.");
-            }
-            var buttonWidth = Mathf.Min(320f, Screen.width - 32f);
-            var buttonRect = new Rect((Screen.width - buttonWidth) * 0.5f, Mathf.Max(8f, Screen.height - 128f), buttonWidth, 72f);
-            if (GUI.Button(buttonRect, "MULTIPLAYER  [" + menuKeyConfig.Value + "]", buttonStyle))
-            {
-                ToggleMenuPanel();
-            }
-        }
-
-        private void DrawOfflineHud()
-        {
-            EnsureMenuStyles();
-            var width = Mathf.Max(180f, Mathf.Min(470f, Screen.width - 24f));
-            var rect = new Rect(12f, 12f, width, 30f);
-            GUI.Box(rect, GUIContent.none, panelStyle);
-            GUI.Label(new Rect(22f, 17f, width - 20f, 22f), "BLOODLINK v" + PluginVersion + "  //  OFFLINE  //  " + menuKeyConfig.Value + " MENU", labelStyle);
-        }
-
-        private void DrawTeammateMarkers()
-        {
-            if (!network.IsConnected || localPlayer == null || localPlayer.cc == null || localPlayer.cc.cam == null) return;
-            var camera = localPlayer.cc.cam;
-            var center = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
-            var halfWidth = Mathf.Max(24f, center.x - 96f);
-            var halfHeight = Mathf.Max(24f, center.y - 28f);
-            foreach (var player in network.Players.Values)
-            {
-                if (player == null || player.PlayerId == network.LocalPlayerId || (player.MovementFlags & 4) != 0 ||
-                    !network.HasFreshPlayerSnapshot(player.PlayerId, 0.75f)) continue;
-                var projected = camera.WorldToScreenPoint(player.Position + Vector3.up * 1.5f);
-                var screenPoint = new Vector2(projected.x, Screen.height - projected.y);
-                if (projected.z < 0f)
-                {
-                    screenPoint = center * 2f - screenPoint;
-                }
-                else if (screenPoint.x >= 20f && screenPoint.x <= Screen.width - 20f &&
-                         screenPoint.y >= 20f && screenPoint.y <= Screen.height - 20f)
-                {
-                    continue;
-                }
-
-                var direction = screenPoint - center;
-                if (direction.sqrMagnitude < 0.001f) direction = Vector2.up;
-                direction.Normalize();
-                var scaleX = halfWidth / Mathf.Max(0.001f, Mathf.Abs(direction.x));
-                var scaleY = halfHeight / Mathf.Max(0.001f, Mathf.Abs(direction.y));
-                var markerCenter = center + direction * Mathf.Min(scaleX, scaleY);
-                var rect = new Rect(markerCenter.x - 88f, markerCenter.y - 14f, 176f, 28f);
-                rect.x = Mathf.Clamp(rect.x, 4f, Screen.width - rect.width - 4f);
-                rect.y = Mathf.Clamp(rect.y, 4f, Screen.height - rect.height - 4f);
-                var distance = Vector3.Distance(localPlayer.transform.position, player.Position);
-                GUI.Box(rect, (player.PlayerName ?? "PLAYER") + "  " + player.Health + " HP  " + Mathf.RoundToInt(distance) + " m");
-            }
-        }
-
         private void UpdateTeamMarkers()
         {
             for (var i = activeTeamMarkers.Count - 1; i >= 0; i--)
@@ -1211,7 +1292,7 @@ namespace ULTRAKILL.Bloodlink.Core
             if (!network.IsConnected || showPanel || localPlayer == null || localPlayer.dead ||
                 teamMarkerKeyConfig == null || !Input.GetKeyDown(teamMarkerKeyConfig.Value)) return;
 
-            var camera = localPlayer.cc != null ? localPlayer.cc.cam : Camera.main;
+            var camera = LocalView;
             if (camera == null) return;
             unchecked { nextTeamMarkerSequence++; }
             if (nextTeamMarkerSequence == 0) nextTeamMarkerSequence = 1;
@@ -1286,42 +1367,6 @@ namespace ULTRAKILL.Bloodlink.Core
             });
         }
 
-        private void DrawTeamMarkers()
-        {
-            if (activeTeamMarkers.Count == 0 || localPlayer == null) return;
-            var camera = localPlayer.cc != null ? localPlayer.cc.cam : Camera.main;
-            if (camera == null) return;
-            var center = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
-            foreach (var marker in activeTeamMarkers)
-            {
-                PlayerSnapshot owner;
-                var ownerName = network.Players.TryGetValue(marker.OwnerPlayerId, out owner) && owner != null
-                    ? owner.PlayerName : "PLAYER";
-                var projection = camera.WorldToScreenPoint(marker.Position);
-                var screen = new Vector2(projection.x, Screen.height - projection.y);
-                if (projection.z < 0f) screen = center * 2f - screen;
-                var visible = projection.z > 0f && screen.x >= 16f && screen.x <= Screen.width - 16f &&
-                    screen.y >= 16f && screen.y <= Screen.height - 16f;
-                if (!visible)
-                {
-                    var direction = screen - center;
-                    if (direction.sqrMagnitude < 0.001f) direction = Vector2.up;
-                    direction.Normalize();
-                    var maxX = Mathf.Max(20f, center.x - 92f);
-                    var maxY = Mathf.Max(20f, center.y - 24f);
-                    var scale = Mathf.Min(maxX / Mathf.Max(0.001f, Mathf.Abs(direction.x)),
-                        maxY / Mathf.Max(0.001f, Mathf.Abs(direction.y)));
-                    screen = center + direction * scale;
-                }
-                var distance = Mathf.RoundToInt(Vector3.Distance(localPlayer.transform.position, marker.Position));
-                var label = ownerName + (marker.Kind == 1 ? "  ENEMY" : "  LOCATION") + "  " + distance + " m";
-                var rect = new Rect(screen.x - 92f, screen.y - 20f, 184f, 40f);
-                rect.x = Mathf.Clamp(rect.x, 2f, Screen.width - rect.width - 2f);
-                rect.y = Mathf.Clamp(rect.y, 2f, Screen.height - rect.height - 2f);
-                GUI.Box(rect, "!\n" + label);
-            }
-        }
-
         private void DrawLevelLoadingOverlay()
         {
             EnsureMenuStyles();
@@ -1340,23 +1385,22 @@ namespace ULTRAKILL.Bloodlink.Core
                 GUI.Box(new Rect(0f, 0f, screenWidth, screenHeight), GUIContent.none, scrimStyle);
                 GUI.Box(card, GUIContent.none, panelStyle);
                 GUILayout.BeginArea(new Rect(card.x + 24f, card.y + 20f, card.width - 48f, card.height - 40f));
-                GUILayout.Label("BLOODLINK  //  LEVEL SYNCHRONIZATION", sectionStyle);
+                GUILayout.Label(Localize("BLOODLINK  //  LEVEL SYNCHRONIZATION"), sectionStyle);
                 GUILayout.Space(10f);
-                GUILayout.Label(SceneLoadPatch.LoadingStatus, loadingStatusStyle, GUILayout.ExpandHeight(true));
+                GUILayout.Label(Localize(SceneLoadPatch.LoadingStatus), loadingStatusStyle, GUILayout.ExpandHeight(true));
                 GUILayout.FlexibleSpace();
-                if (SceneLoadPatch.CanManuallyReady && GUILayout.Button("I'M READY - START WHEN EVERYONE IS READY", selectedTabStyle, GUILayout.Height(44f)))
+                if (SceneLoadPatch.CanManuallyReady && GUILayout.Button(Localize("I'M READY - START WHEN EVERYONE IS READY"), selectedTabStyle, GUILayout.Height(44f)))
                     SceneLoadPatch.MarkLocalReady();
                 else if (SceneLoadPatch.IsLocallyReady)
-                    GUILayout.Label(SceneLoadPatch.LocalReadyStatus, sectionStyle);
-                if (SceneLoadPatch.CanCancelHostTransition && GUILayout.Button(
-                    SceneLoadPatch.IsJoinOnlyBarrier ? "CANCEL JOIN SYNC" : "CANCEL LEVEL CHANGE", buttonStyle, GUILayout.Height(36f)))
+                    GUILayout.Label(Localize(SceneLoadPatch.LocalReadyStatus), sectionStyle);
+                if (SceneLoadPatch.CanCancelHostTransition && GUILayout.Button(Localize(SceneLoadPatch.IsJoinOnlyBarrier ? "CANCEL JOIN SYNC" : "CANCEL LEVEL CHANGE"), buttonStyle, GUILayout.Height(36f)))
                     SceneLoadPatch.CancelHostTransitionByUser();
-                if (GUILayout.Button("OPEN SESSION MENU", buttonStyle, GUILayout.Height(40f)))
+                if (GUILayout.Button(Localize("OPEN SESSION MENU"), buttonStyle, GUILayout.Height(40f)))
                 {
                     SetPanelVisible(true);
-                    menuTab = 3;
+                    if (NativeTerminalReady) ShowTerminalScreen(0);
                 }
-                if (GUILayout.Button("DISCONNECT AND CLOSE READY SCREEN", buttonStyle, GUILayout.Height(40f)))
+                if (GUILayout.Button(Localize("DISCONNECT AND CLOSE READY SCREEN"), buttonStyle, GUILayout.Height(40f)))
                     ExitReadinessScreen();
                 GUILayout.EndArea();
             }
@@ -1366,42 +1410,7 @@ namespace ULTRAKILL.Bloodlink.Core
             }
         }
 
-        private void DrawCoopHud()
-        {
-            EnsureMenuStyles();
-            GUI.Label(new Rect(16f, 10f, 300f, 20f), "BLOODLINK  //  " + network.PingMilliseconds + " ms" +
-                (FriendlyFireEnabled ? "  //  FOGO AMIGO" : string.Empty), labelStyle);
-            var row = 0;
-            foreach (var player in network.Players.Values.OrderBy(p => p.PlayerId))
-            {
-                if (player.PlayerId == network.LocalPlayerId) continue;
-                var dead = (player.MovementFlags & 4) != 0;
-                var y = 38f + row * 78f;
-                var card = new Rect(16f, y, Mathf.Min(290f, Screen.width - 32f), 65f);
-                DrawHudRect(card, new Color(0.025f, 0.02f, 0.025f, 0.82f));
-                var face = new Rect(card.x + 6f, card.y + 9f, 40f, 42f);
-                DrawHudRect(new Rect(face.x + 6f, face.y - 5f, 40f, 42f), new Color(0.65f, 0.65f, 0.68f, 1f));
-                DrawHudRect(face, Color.white);
-                DrawHudRect(new Rect(face.x + 3f, face.y + 3f, face.width - 6f, face.height - 6f), new Color(0.12f, 0.13f, 0.16f));
-                // A forward-facing V1 visor inside a raised white portrait frame.
-                DrawHudRect(new Rect(face.x + 8f, face.y + 9f, 24f, 20f), dead ? Color.gray : new Color(0.72f, 0.76f, 0.83f));
-                DrawHudRect(new Rect(face.x + 10f, face.y + 15f, 20f, 5f), dead ? new Color(0.2f, 0.2f, 0.2f) :
-                    PlayerAppearanceColor.Unpack(player.LightColor));
-                DrawHudRect(new Rect(face.x + 15f, face.y + 30f, 10f, 3f), Color.white);
-                var nameX = card.x + 62f;
-                GUI.Label(new Rect(nameX, card.y + 3f, card.width - 70f, 22f), player.PlayerName ?? "PLAYER", hudTextStyle);
-                var bar = new Rect(nameX, card.y + 31f, card.width - 75f, 17f);
-                DrawHudRect(new Rect(bar.x - 2f, bar.y - 2f, bar.width + 4f, bar.height + 4f), Color.white);
-                DrawHudRect(bar, new Color(0.17f, 0.015f, 0.025f));
-                var cap = player.Health > 100 ? 200f : 100f;
-                DrawHudRect(new Rect(bar.x, bar.y, bar.width * (dead ? 0f : Mathf.Clamp01(player.Health / cap)), bar.height),
-                    new Color(0.9f, 0.035f, 0.08f));
-                GUI.Label(new Rect(nameX, card.y + 46f, card.width - 70f, 19f),
-                    dead ? "ELIMINADO / ESPECTADOR" : player.Health + " HP" +
-                    (network.HasFreshPlayerSnapshot(player.PlayerId, 2f) ? string.Empty : "  /  SEM SINAL"), labelStyle);
-                row++;
-            }
-        }
+        private static string Localize(string value) => BloodlinkLocalization.Text(value);
 
         private static void DrawHudRect(Rect rect, Color color)
         {
@@ -1409,160 +1418,6 @@ namespace ULTRAKILL.Bloodlink.Core
             var old = GUI.color; GUI.color = color;
             GUI.DrawTexture(rect, Texture2D.whiteTexture);
             GUI.color = old;
-        }
-
-        private void SelectMenuTab(int tab)
-        {
-            if (menuTab == tab) return;
-            menuTab = tab;
-            panelContentScroll = Vector2.zero;
-        }
-
-        private void DrawMultiplayerPanel()
-        {
-            EnsureMenuStyles();
-            if (!loggedPanelDraw)
-            {
-                loggedPanelDraw = true;
-                Logger.LogInfo("Bloodlink panel rendered.");
-            }
-            var previousMatrix = GUI.matrix;
-            var scale = GetUiScale();
-            GUI.matrix = previousMatrix * Matrix4x4.Scale(new Vector3(scale, scale, 1f));
-            try
-            {
-                var screenWidth = Screen.width / scale;
-                var screenHeight = Screen.height / scale;
-                var margin = Mathf.Min(24f, Mathf.Max(6f, screenWidth * 0.02f));
-                var width = Mathf.Max(320f, Mathf.Min(1080f, screenWidth - margin * 2f));
-                var height = Mathf.Max(280f, Mathf.Min(860f, screenHeight - margin * 2f));
-                var panel = new Rect((screenWidth - width) * 0.5f, (screenHeight - height) * 0.5f, width, height);
-
-                GUI.Box(new Rect(0f, 0f, screenWidth, screenHeight), GUIContent.none, scrimStyle);
-                GUI.Box(panel, GUIContent.none, panelStyle);
-                GUI.DrawTexture(new Rect(panel.x, panel.y, 6f, panel.height), accentTexture);
-                GUI.DrawTexture(new Rect(panel.x + 6f, panel.y + 72f, panel.width - 6f, 2f), accentTexture);
-                GUI.Box(new Rect(panel.x + 6f, panel.y + 4f, panel.width - 10f, 64f), GUIContent.none, scrimStyle);
-                GUI.Label(new Rect(panel.x + 26f, panel.y + 9f, panel.width - 220f, 34f), "BLOODLINK  //  CO-OP", titleStyle);
-                GUI.Label(new Rect(panel.x + 28f, panel.y + 43f, panel.width - 240f, 20f),
-                    "ULTRAKILL MULTIPLAYER SYSTEM     /     " + PluginVersion, sectionStyle);
-                var closeRect = new Rect(panel.x + panel.width - 154f, panel.y + 17f, 128f, 38f);
-                if (GUI.Button(closeRect, "CLOSE  [ESC]", buttonStyle))
-                {
-                    SetPanelVisible(false);
-                    Logger.LogInfo("Bloodlink panel closed.");
-                    return;
-                }
-
-                var contentRect = new Rect(panel.x + 22f, panel.y + 90f, panel.width - 44f, panel.height - 108f);
-                GUILayout.BeginArea(contentRect);
-                GUILayout.BeginHorizontal();
-
-                var navigationWidth = Mathf.Clamp(width * 0.22f, 138f, 184f);
-                GUILayout.BeginVertical(GUILayout.Width(navigationWidth), GUILayout.ExpandHeight(true));
-                GUILayout.Label("OPERATIONS", sectionStyle, GUILayout.Height(28f));
-                GUILayout.Space(8f);
-                if (GUILayout.Button("01   /   CREATE ROOM", menuTab == 0 ? selectedTabStyle : buttonStyle, GUILayout.Height(48f))) SelectMenuTab(0);
-                if (GUILayout.Button("02   /   JOIN / FIND", menuTab == 1 ? selectedTabStyle : buttonStyle, GUILayout.Height(48f))) SelectMenuTab(1);
-                if (GUILayout.Button("03   /   CUSTOMIZE V1", menuTab == 2 ? selectedTabStyle : buttonStyle, GUILayout.Height(48f))) SelectMenuTab(2);
-                if (GUILayout.Button("04   /   DIAGNOSTICS", menuTab == 3 ? selectedTabStyle : buttonStyle, GUILayout.Height(48f))) SelectMenuTab(3);
-                GUILayout.FlexibleSpace();
-                GUILayout.Label(network.IsConnected ? "LINK  /  ONLINE" : network.IsRunning ? "LINK  /  WAITING" : "LINK  /  OFFLINE", sectionStyle);
-                GUILayout.Label("MENU KEY  " + menuKeyConfig.Value + "\nMOUSE  /  FREE TO CLICK", labelStyle);
-                GUILayout.EndVertical();
-
-                GUILayout.Space(18f);
-                GUILayout.BeginVertical(GUILayout.ExpandWidth(true), GUILayout.ExpandHeight(true));
-                GUILayout.BeginVertical(panelStyle, GUILayout.ExpandWidth(true));
-                GUILayout.Label("SESSION STATUS   //   " + status, statusStyle, GUILayout.MinHeight(38f), GUILayout.ExpandWidth(true));
-                GUILayout.EndVertical();
-                GUILayout.Space(8f);
-                DrawPrimaryActions();
-                GUILayout.Space(8f);
-                panelContentScroll = GUILayout.BeginScrollView(panelContentScroll, GUILayout.ExpandHeight(true), GUILayout.ExpandWidth(true));
-                if (menuTab == 0) DrawCreateRoomTab();
-                else if (menuTab == 1) DrawJoinRoomTab();
-                else if (menuTab == 2) DrawAppearanceTab();
-                else DrawDiagnosticsTab();
-                GUILayout.EndScrollView();
-                GUILayout.EndVertical();
-
-                GUILayout.EndHorizontal();
-                GUILayout.EndArea();
-            }
-            finally
-            {
-                GUI.matrix = previousMatrix;
-            }
-        }
-
-        private void DrawPrimaryActions()
-        {
-            GUILayout.BeginHorizontal();
-            if (!network.IsRunning)
-            {
-                if (GUILayout.Button("HOST GAME", selectedTabStyle, GUILayout.Height(44f)))
-                {
-                    SelectMenuTab(0);
-                    StartHost();
-                }
-                if (GUILayout.Button("SEARCH LAN", selectedTabStyle, GUILayout.Height(44f)))
-                {
-                    SelectMenuTab(1);
-                    lobbyScroll = Vector2.zero;
-                    DiscoverLan();
-                }
-            }
-            else if (network.IsDiscovering)
-            {
-                if (GUILayout.Button("STOP SEARCH", buttonStyle, GUILayout.Height(44f))) DisconnectSession();
-                if (GUILayout.Button("HOST GAME", selectedTabStyle, GUILayout.Height(44f)))
-                {
-                    SelectMenuTab(0);
-                    StartHost();
-                }
-            }
-            else
-            {
-                if (network.CanRetryConnection)
-                {
-                    if (GUILayout.Button("RETRY CONNECTION", selectedTabStyle, GUILayout.Height(44f)))
-                        RetryClientConnection();
-                    if (GUILayout.Button("CANCEL", buttonStyle, GUILayout.Height(44f))) DisconnectSession();
-                    GUILayout.EndHorizontal();
-                    return;
-                }
-                if (network.IsHost)
-                {
-                    if (SceneLoadPatch.CanManuallyReady && GUILayout.Button("I'M READY", selectedTabStyle, GUILayout.Height(44f)))
-                        SceneLoadPatch.MarkLocalReady();
-                    else if (SceneLoadPatch.IsLocallyReady)
-                        GUILayout.Label("READY - WAITING FOR PLAYERS", sectionStyle, GUILayout.ExpandWidth(true));
-                    if (SceneLoadPatch.CanCancelHostTransition && GUILayout.Button(
-                        SceneLoadPatch.IsJoinOnlyBarrier ? "CANCEL JOIN SYNC" : "CANCEL CHANGE", buttonStyle, GUILayout.Height(44f)))
-                        SceneLoadPatch.CancelHostTransitionByUser();
-                    if (!SceneLoadPatch.IsTransitionInProgress)
-                    {
-                        if (GUILayout.Button("LOAD SELECTED LEVEL", buttonStyle, GUILayout.Height(44f)))
-                            LoadSelectedStartLevel();
-                    }
-                }
-                else if (SceneLoadPatch.CanManuallyReady && GUILayout.Button("I'M READY", selectedTabStyle, GUILayout.Height(44f)))
-                    SceneLoadPatch.MarkLocalReady();
-                else if (!network.IsHost && SceneLoadPatch.IsLocallyReady)
-                    GUILayout.Label("READY - WAITING FOR HOST", sectionStyle, GUILayout.ExpandWidth(true));
-                var disconnectLabel = network.IsHost ? "CLOSE ROOM" : network.IsConnected ? "LEAVE ROOM" :
-                    network.IsReconnecting ? "CANCEL RECONNECT" : "CANCEL CONNECTION";
-                if (GUILayout.Button(disconnectLabel, buttonStyle, GUILayout.Height(44f))) DisconnectSession();
-            }
-            GUILayout.EndHorizontal();
-            if (network.IsConnected)
-            {
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("RESYNC WORLD + REBUILD V1", buttonStyle, GUILayout.Height(36f))) RequestWorldResync();
-                GUILayout.Label(worldObjectSync.Diagnostics + "  /  " + sceneObjectStateSync.Diagnostics + "  /  " + ItemSync.Diagnostics, sectionStyle);
-                GUILayout.EndHorizontal();
-            }
         }
 
         private void RequestWorldResync()
@@ -1579,12 +1434,46 @@ namespace ULTRAKILL.Bloodlink.Core
             Logger.LogInfo("Manual world resynchronization requested. " + worldObjectSync.Diagnostics + " " + ItemSync.Diagnostics);
         }
 
+        // Everything that describes one attempt at one level. A new level, a party
+        // restart and the end of a session all start from the same clean state.
+        private void ResetSharedWorld()
+        {
+            NativeTraversalAuthority.Reset(); PlatformerSync.Reset(); DoorPresence.Reset(); V2ChaseExitRelay.Reset(); WorldInputSync.Reset(); RoomStreaming.Reset();
+            TramSync.Reset(); PhysicalShockwaveSync.Reset(); SharedPuzzleSync.Reset(); BloodFillerSync.Reset();
+            CoinMechanismSync.Reset(); WorldMechanismSync.Reset(); SharedHookEvents.Reset(); SecretBonusReplicationPatch.Reset();
+            PrimeAttackEffectSync.Reset(); FraudAttackSync.Reset(); enemyExplosionSync.Reset();
+            PlayerProjectileSync.Reset(); SprayProjectileSync.Reset(); EnemyNailSync.Reset(); FireSync.Reset(); MinigameSync.Reset(); PlayerSplashes.Reset(); PlayerWeaponResources.Reset();
+            activeTeamMarkers.Clear(); ReleaseSpearedBody();
+        }
+
         private void DisconnectSession()
         {
+            ResetPartyRestart();
+            spectator.PrepareForRespawn();
+            EndCinemaCamera(); StopReplayRecording();
+            ResetSlashCheats();
+            ResetVoice();
+            pendingHostScreenAfterJoin = false;
+            RoomStreaming.RestoreOwnRooms();
+            ResetSharedWorld();
+            CancelReconnect();
+            steamOperationGeneration++;
+            steamSearchGeneration++;
+            steamLobbies?.Close();
+            RestoreTerminalMovementRule();
+            terminalRemoteSpeed = 1f;
             EnemyMeleeSync.Reset();
+            MuseumChessSession.Reset();
+            EncounterRecovery.Reset();
+            LevelExitCoordinator.Reset();
+            WaveIntegrityVerifier.Reset();
             worldObjectSync.Reset();
             sceneObjectStateSync.Reset();
             ItemSync.Reset();
+            NativeMechanisms.Reset();
+            SecretMissionSync.Reset();
+            SceneChangeAuthority.Reset();
+            ClearNextDestination();
             SceneLoadPatch.ResetSession();
             enemyProjectileSync.Reset();
             enemyExplosionSync.Reset();
@@ -1593,18 +1482,18 @@ namespace ULTRAKILL.Bloodlink.Core
             activeTeamMarkers.Clear();
             teamMarkerSequences.Clear();
             teamMarkerRateLimiter.Clear();
-            fireRateLimiter.Clear();
+            fireRateLimiter.Clear(); weaponEffectRateLimiter.Clear(); localWeaponEffectRateLimiter.Clear();
             animationRateLimiter.Clear();
-            coinProjectileRateLimiter.Clear();
-            nailProjectileRateLimiter.Clear();
-            rocketProjectileRateLimiter.Clear();
             damageRequestSequences.Clear();
             damageRequestRateLimiter.Clear();
             resyncRequestRateLimiter.Clear();
             playerVitalsRequestSequences.Clear();
             playerVitalsRateLimiter.Clear();
-            PlayerVitalsRequestAuthority.Reset();
+            traversalClaimSequences.Clear();
+            traversalClaimRateLimiter.Clear();
+            ResetVitalsSession();
             pendingDamage.Clear();
+            ResetSecretBonusSession();
             pendingLocalVitals = null;
             pendingSceneVitalsReset = false;
             teamWipeTimer = 0f;
@@ -1631,111 +1520,18 @@ namespace ULTRAKILL.Bloodlink.Core
             status = message;
         }
 
-        private void RetryClientConnection()
-        {
-            var relay = network.IsRelaySession;
-            DisconnectSession();
-            if (relay) StartRelayClient();
-            else StartClient();
-        }
-
-        private void DrawCreateRoomTab()
-        {
-            GUILayout.Label("HOST SETTINGS", sectionStyle);
-            var previousEnabled = GUI.enabled;
-            GUI.enabled = !network.IsRunning || network.IsHost;
-            var shownFriendlyFire = network.IsConnected && !network.IsHost ? FriendlyFireEnabled : friendlyFireConfig.Value;
-            var friendlyFire = GUILayout.Toggle(shownFriendlyFire, "FOGO AMIGO  /  permitir dano entre jogadores");
-            if ((!network.IsRunning || network.IsHost) && friendlyFire != friendlyFireConfig.Value)
-            {
-                friendlyFireConfig.Value = friendlyFire;
-                if (network.IsHost) network.BroadcastReliable(MessageType.SessionRules, new[] { (byte)(friendlyFire ? 1 : 0) });
-            }
-            GUI.enabled = previousEnabled;
-            if (network.IsConnected && !network.IsHost) GUILayout.Label("FOGO AMIGO: " + (FriendlyFireEnabled ? "ATIVADO" : "DESATIVADO") + "  /  controlado pelo host", labelStyle);
-            DrawTextField("PLAYER NAME", ref playerName, 24);
-            DrawTextField("ROOM NAME", ref lobbyName, 40);
-            DrawTextField("BIND IPv4", ref bindAddress, 15);
-            GUILayout.Label("Use 0.0.0.0 for all adapters, or enter a LAN / VPN adapter address.", labelStyle);
-            DrawTextField("PASSWORD", ref password, 32, true);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("MAX PLAYERS", labelStyle, GUILayout.Width(150f));
-            if (GUILayout.Button("-", buttonStyle, GUILayout.Width(40f))) maxPlayers = Math.Max(2, maxPlayers - 1);
-            GUILayout.Label(maxPlayers + " PLAYERS", labelStyle, GUILayout.Width(120f));
-            if (GUILayout.Button("+", buttonStyle, GUILayout.Width(40f))) maxPlayers = Math.Min(4, maxPlayers + 1);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("VISIBILITY", labelStyle, GUILayout.Width(150f));
-            if (GUILayout.Button(isPublic ? "PUBLIC LAN ROOM" : "PRIVATE ROOM", buttonStyle, GUILayout.Width(220f))) isPublic = !isPublic;
-            GUILayout.EndHorizontal();
-            GUILayout.Space(8f);
-            GUILayout.Label("ONLINE RELAY", sectionStyle);
-            GUILayout.Label("Create an internet room with a short join code. LAN and direct IP hosting stay available above.", labelStyle);
-            if (!network.IsRunning && GUILayout.Button(relayStartPending ? "CREATING RELAY ROOM..." : "HOST WITH UNITY RELAY",
-                selectedTabStyle, GUILayout.Height(42f)) && !relayStartPending) StartRelayHost();
-            if (network.IsRunning && network.IsHost && !string.IsNullOrEmpty(network.RelayJoinCode))
-            {
-                GUILayout.Label("RELAY JOIN CODE  " + network.RelayJoinCode, selectedTabStyle);
-                if (GUILayout.Button("COPY JOIN CODE", buttonStyle, GUILayout.Height(34f))) GUIUtility.systemCopyBuffer = network.RelayJoinCode;
-            }
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("SESSION DIFFICULTY", labelStyle, GUILayout.Width(150f));
-            if (GUILayout.Button("-", buttonStyle, GUILayout.Width(40f)))
-                sessionDifficultyConfig.Value = Mathf.Max(0, sessionDifficultyConfig.Value - 1);
-            GUILayout.Label(((GameDifficulty)Mathf.Clamp(sessionDifficultyConfig.Value, 0, 4)).GetDifficultyName(), labelStyle, GUILayout.Width(170f));
-            if (GUILayout.Button("+", buttonStyle, GUILayout.Width(40f)))
-                sessionDifficultyConfig.Value = Mathf.Min(4, sessionDifficultyConfig.Value + 1);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("CO-OP PROFILE", labelStyle, GUILayout.Width(150f));
-            if (GUILayout.Button("<", buttonStyle, GUILayout.Width(40f)))
-                cooperativeModeConfig.Value = (Mathf.Clamp(cooperativeModeConfig.Value, 0, 2) + 2) % 3;
-            var profileName = cooperativeModeConfig.Value == 0 ? "CLASSIC CO-OP" :
-                cooperativeModeConfig.Value == 1 ? "BALANCED CO-OP" : "CHAOS CO-OP";
-            GUILayout.Label(profileName, labelStyle, GUILayout.Width(170f));
-            if (GUILayout.Button(">", buttonStyle, GUILayout.Width(40f)))
-                cooperativeModeConfig.Value = (Mathf.Clamp(cooperativeModeConfig.Value, 0, 2) + 1) % 3;
-            GUILayout.EndHorizontal();
-            GUILayout.Label("Enemy durability scales with the number of connected players.", labelStyle);
-            GUILayout.Space(8f);
-            GUILayout.Label("INITIAL CAMPAIGN LEVEL", sectionStyle);
-            var missionNumber = GetMissionName.GetMissionNumberOnly(startMissionNumber);
-            var missionName = GetMissionName.GetMissionNameOnly(startMissionNumber);
-            GUILayout.Label(missionNumber + "  " + missionName, labelStyle);
-            startMissionScroll = GUILayout.BeginScrollView(startMissionScroll, GUILayout.Height(118f));
-            var missions = availableMissions;
-            var missionColumns = Screen.width / GetUiScale() < 900f ? 2 : 3;
-            var missionButtonHeight = missionColumns == 2 ? 40f : 30f;
-            for (var row = 0; row < missions.Length; row += missionColumns)
-            {
-                GUILayout.BeginHorizontal();
-                for (var column = 0; column < missionColumns && row + column < missions.Length; column++)
-                {
-                    var mission = missions[row + column];
-                    var label = GetMissionName.GetMissionNumberOnly(mission) + "  " + GetMissionName.GetMissionNameOnly(mission);
-                    if (GUILayout.Button(label, startMissionNumber == mission ? selectedTabStyle : buttonStyle,
-                        GUILayout.Height(missionButtonHeight)))
-                        startMissionNumber = mission;
-                }
-                GUILayout.EndHorizontal();
-            }
-            GUILayout.EndScrollView();
-            GUILayout.Space(10f);
-            if (!network.IsRunning) GUILayout.Label("Set your options above, then choose HOST GAME.", labelStyle);
-            else if (network.IsHost)
-                GUILayout.Label("Use LOAD SELECTED LEVEL above when the party is ready.", labelStyle);
-            if (network.IsHost || network.IsConnected) DrawPlayerRoster();
-        }
-
         private static int[] BuildAvailableMissions()
         {
             var missions = new List<int>(48);
             for (var mission = 1; mission <= 35; mission++) missions.Add(mission);
+            missions.AddRange(SecretMissionCatalog.Missions);
             for (var mission = 100; mission <= 109; mission++) missions.Add(mission);
             missions.Add(666);
             missions.Add(667);
             missions.Add(668);
-            missions.RemoveAll(mission => string.IsNullOrEmpty(GetMissionName.GetSceneName(mission)));
+            missions.Add(SecretMissionCatalog.Sandbox);
+            missions.Add(SecretMissionCatalog.CyberGrind);
+            missions.RemoveAll(mission => string.IsNullOrEmpty(SecretMissionCatalog.SceneName(mission)));
             return missions.ToArray();
         }
 
@@ -1746,7 +1542,7 @@ namespace ULTRAKILL.Bloodlink.Core
                 status = "A level transition is already in progress.";
                 return;
             }
-            var sceneName = GetMissionName.GetSceneName(startMissionNumber);
+            var sceneName = SelectedGameMode == 1 ? "CreditsMuseum2" : SecretMissionCatalog.SceneName(startMissionNumber);
             if (string.IsNullOrEmpty(sceneName))
             {
                 status = "Selected mission is not available in this game build.";
@@ -1759,7 +1555,8 @@ namespace ULTRAKILL.Bloodlink.Core
                 SessionDifficultyOverride.Apply(SessionDifficulty);
                 CooperativeMode = Mathf.Clamp(cooperativeModeConfig.Value, 0, 2);
                 SceneHelper.LoadSceneAsync(sceneName);
-                status = "Host is loading " + GetMissionName.GetMissionNumberOnly(startMissionNumber) + ".";
+                PublishTerminalSessionRules();
+                status = "Host is loading " + SecretMissionCatalog.NumberLabel(startMissionNumber) + ".";
             }
             catch (Exception ex)
             {
@@ -1780,200 +1577,10 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void RestoreBackgroundExecution()
         {
+            BackgroundFrameLimit.Restore(); FrameSpiral.Restore();
             if (!hasSavedRunInBackground) return;
             Application.runInBackground = previousRunInBackground;
             hasSavedRunInBackground = false;
-        }
-
-        private void DrawJoinRoomTab()
-        {
-            GUILayout.Label("JOIN WITH UNITY RELAY", sectionStyle);
-            DrawTextField("RELAY JOIN CODE", ref relayJoinCode, 12);
-            if (!network.IsRunning && GUILayout.Button("JOIN RELAY ROOM", selectedTabStyle, GUILayout.Height(40f))) StartRelayClient();
-            GUILayout.Label("JOIN BY ADDRESS", sectionStyle);
-            DrawTextField("PLAYER NAME", ref playerName, 24);
-            DrawTextField("HOST IP / VPN IP", ref address, 48);
-            DrawTextField("UDP PORT", ref portText, 5);
-            DrawTextField("ROOM PASSWORD", ref password, 32, true);
-            GUILayout.BeginHorizontal();
-            if (!network.IsHost && (!network.IsRunning || network.IsDiscovering) &&
-                GUILayout.Button("CONNECT BY IP", buttonStyle, GUILayout.Height(40f))) StartClient();
-            if (!network.IsHost && (!network.IsRunning || network.IsDiscovering) &&
-                GUILayout.Button(network.IsDiscovering ? "REFRESH LAN SEARCH" : "FIND LAN ROOMS", buttonStyle, GUILayout.Height(40f)))
-            {
-                lobbyScroll = Vector2.zero;
-                DiscoverLan();
-            }
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(8f);
-            GUILayout.Label("DETECTED ROOMS", sectionStyle);
-            GUILayout.Label(network.IsDiscovering ? "Scanning the local network..." : "Rooms found: " + network.DiscoveredLobbies.Count, labelStyle);
-            lobbyScroll = GUILayout.BeginScrollView(lobbyScroll, GUILayout.Height(160f));
-            var canJoinDiscovered = !network.IsHost && (!network.IsRunning || network.IsDiscovering);
-            foreach (var lobby in network.DiscoveredLobbies.ToArray())
-            {
-                var lockLabel = lobby.RequiresPassword ? " [LOCKED]" : string.Empty;
-                var label = $"JOIN  {lobby.Name}{lockLabel}   {lobby.PlayerCount}/{lobby.MaxPlayers}   {lobby.Address}:{lobby.Port}";
-                if (canJoinDiscovered && GUILayout.Button(label, buttonStyle, GUILayout.Height(44f))) JoinLobby(lobby);
-            }
-            GUILayout.EndScrollView();
-            if (network.IsConnected) DrawPlayerRoster();
-        }
-
-        private void DrawDiagnosticsTab()
-        {
-            GUILayout.Label("LIVE CONNECTION", sectionStyle);
-            var connectionState = network.IsReconnecting ? "RECONNECTING" : network.IsConnected ? "CONNECTED" :
-                network.CanRetryConnection ? "CONNECTION FAILED" : network.IsRunning ? "CONNECTING" : "OFFLINE";
-            var connectionRole = network.IsHost ? "HOST" : network.IsConnected ? "CLIENT" :
-                network.CanRetryConnection ? "CLIENT (FAILED)" : network.IsRunning ? "CLIENT (CONNECTING)" : "OFFLINE";
-            GUILayout.Label("State: " + connectionState, labelStyle);
-            GUILayout.Label("Role: " + connectionRole, labelStyle);
-            GUILayout.Label("Players: " + network.Players.Count + " / " + (network.IsHost ? maxPlayers.ToString() : "4"), labelStyle);
-            GUILayout.Label("UDP port: " + (network.ListenPort == 0 ? portText : network.ListenPort.ToString()), labelStyle);
-            GUILayout.Space(8f);
-            GUILayout.Label("ROUND TRIP TIME  " + network.PingMilliseconds + " ms", sectionStyle);
-            GUILayout.Label("RTT P95: " + network.Rtt95Milliseconds + " ms", labelStyle);
-            GUILayout.Label("Jitter EWMA: " + network.JitterMilliseconds.ToString("0.0") + " ms", labelStyle);
-            GUILayout.Label("Snapshot loss estimate: " + network.PacketLossPercent.ToString("0.0") + "%", labelStyle);
-            GUILayout.Label("Snapshot TX / RX: " + network.SnapshotSendRate.ToString("0.0") + " / " + network.SnapshotReceiveRate.ToString("0.0") + " per s", labelStyle);
-            GUILayout.Label("Packet TX / RX: " + network.PacketSendRate.ToString("0.0") + " / " + network.PacketReceiveRate.ToString("0.0") + " per s", labelStyle);
-            GUILayout.Label("Traffic TX / RX: " + network.SentBytesPerSecond.ToString("0") + " / " + network.ReceivedBytesPerSecond.ToString("0") + " B/s", labelStyle);
-            if (!string.IsNullOrEmpty(network.LastError)) GUILayout.Label("Last error: " + network.LastError, labelStyle);
-            DrawPlayerRoster();
-        }
-
-        private void DrawAppearanceTab()
-        {
-            GUILayout.Label("V1 COLOR PROFILE", sectionStyle);
-            GUILayout.Label("Colors are saved locally and sent with your player snapshots.", labelStyle);
-            GUILayout.Space(8f);
-            DrawTextField("PRIMARY  #RRGGBB", ref primaryColorText, 7);
-            DrawTextField("SECONDARY  #RRGGBB", ref secondaryColorText, 7);
-            DrawTextField("LIGHTS  #RRGGBB", ref lightColorText, 7);
-            DrawInteractiveColorPicker();
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("GLOW INTENSITY", labelStyle, GUILayout.Width(150f));
-            var sliderWidth = Mathf.Max(100f, Mathf.Min(260f, (Screen.width / GetUiScale() - 128f) * 0.3f));
-            var glow = GUILayout.HorizontalSlider(glowIntensityConfig.Value, 0f, 255f, GUILayout.Width(sliderWidth));
-            glowIntensityConfig.Value = Mathf.RoundToInt(glow);
-            GUILayout.Label(glowIntensityConfig.Value.ToString(), labelStyle, GUILayout.Width(40f));
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(8f);
-            GUILayout.Label("PRESETS", sectionStyle);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("BLOOD", buttonStyle)) ApplyAppearancePreset("#CC2F3D", "#30343B", "#75D9FF", 96);
-            if (GUILayout.Button("CERULEAN", buttonStyle)) ApplyAppearancePreset("#236B9B", "#152D43", "#54D9FF", 180);
-            if (GUILayout.Button("GOLD", buttonStyle)) ApplyAppearancePreset("#C99A32", "#46351E", "#FFF0A6", 150);
-            GUILayout.EndHorizontal();
-            UpdateAppearanceConfig();
-            GUILayout.Space(8f);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("LIVE V1 PREVIEW", sectionStyle, GUILayout.Width(220f));
-            if (appearancePreview != null && !appearancePreview.IsAvailable)
-            {
-                appearancePreview.Dispose();
-                appearancePreview = null;
-            }
-            if (appearancePreview == null)
-            {
-                var template = FindObjectOfType<PlayerAnimations>();
-                if (template != null) appearancePreview = V1AppearancePreview.Create(template);
-            }
-            if (appearancePreview != null)
-            {
-                if (Event.current.type == EventType.Repaint)
-                    appearancePreview.Render(localPrimaryColor, localSecondaryColor, localLightColor, localGlowIntensity,
-                        previewWeaponSlot, previewWeaponVariation);
-                GUILayout.Label(appearancePreview.Texture, GUILayout.Width(176f), GUILayout.Height(176f));
-                HandlePreviewInteraction(GUILayoutUtility.GetLastRect());
-            }
-            else
-            {
-                GUILayout.Label("V1 preview becomes available when the game's player model is loaded.", labelStyle, GUILayout.Width(280f));
-            }
-            GUILayout.EndHorizontal();
-            if (appearancePreview != null)
-            {
-                GUILayout.Label("ARRASTE PARA GIRAR  /  RODA DO MOUSE PARA ZOOM", labelStyle);
-                GUILayout.BeginHorizontal();
-                appearancePreview.AutoRotate = GUILayout.Toggle(appearancePreview.AutoRotate, "GIRAR AUTOMATICAMENTE");
-                if (GUILayout.Button("ZOOM +", buttonStyle)) appearancePreview.Zoom(-0.3f);
-                if (GUILayout.Button("ZOOM -", buttonStyle)) appearancePreview.Zoom(0.3f);
-                if (GUILayout.Button("RESTAURAR VISAO", buttonStyle)) appearancePreview.ResetView();
-                GUILayout.EndHorizontal();
-                GUILayout.BeginHorizontal();
-                foreach (var slot in new byte[] { 1, 2, 3, 4, 5 })
-                    if (GUILayout.Button(new[] { "", "REVOLVER", "SHOTGUN", "NAILGUN", "RAILCANNON", "ROCKET" }[slot],
-                        previewWeaponSlot == slot ? selectedTabStyle : buttonStyle)) previewWeaponSlot = slot;
-                GUILayout.EndHorizontal();
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("VARIANTE " + (previewWeaponVariation + 1), buttonStyle)) previewWeaponVariation = (byte)((previewWeaponVariation + 1) % 3);
-                if (GUILayout.Button("SOCO", buttonStyle)) appearancePreview.PlayAction(PlayerAnimationAction.Punch);
-                if (GUILayout.Button("MOEDA", buttonStyle)) appearancePreview.PlayAction(PlayerAnimationAction.CoinToss);
-                GUILayout.EndHorizontal();
-            }
-            GUILayout.Label("INVALID HEX VALUES FALL BACK TO THE BLOODLINK DEFAULT.", labelStyle);
-        }
-
-        private void HandlePreviewInteraction(Rect rect)
-        {
-            var current = Event.current;
-            var control = GUIUtility.GetControlID(FocusType.Passive);
-            if (current.type == EventType.MouseDown && current.button == 0 && rect.Contains(current.mousePosition))
-            { GUIUtility.hotControl = control; current.Use(); }
-            else if (current.type == EventType.MouseDrag && GUIUtility.hotControl == control)
-            { appearancePreview.Rotate(current.delta.x * 0.8f); current.Use(); }
-            else if (current.type == EventType.MouseUp && GUIUtility.hotControl == control)
-            { GUIUtility.hotControl = 0; current.Use(); }
-            else if (current.type == EventType.ScrollWheel && rect.Contains(current.mousePosition))
-            { appearancePreview.Zoom(current.delta.y * 0.12f); current.Use(); }
-        }
-
-        private void DrawInteractiveColorPicker()
-        {
-            GUILayout.BeginHorizontal();
-            var parts = new[] { "ARMADURA", "DETALHES", "LUZES" };
-            for (var i = 0; i < parts.Length; i++)
-                if (GUILayout.Button(parts[i], appearanceColorPart == i ? selectedTabStyle : buttonStyle)) appearanceColorPart = i;
-            GUILayout.EndHorizontal();
-            var html = appearanceColorPart == 0 ? primaryColorText : appearanceColorPart == 1 ? secondaryColorText : lightColorText;
-            Color color;
-            if (!ColorUtility.TryParseHtmlString(html, out color)) color = Color.white;
-            var old = color;
-            color.r = DrawColorSlider("R", color.r);
-            color.g = DrawColorSlider("G", color.g);
-            color.b = DrawColorSlider("B", color.b);
-            GUILayout.BeginHorizontal();
-            foreach (var swatch in new[] { "#CC2F3D", "#236B9B", "#C99A32", "#57CB86", "#9955DD", "#F0F0F0", "#25252D", "#FF843D" })
-            {
-                Color sample; ColorUtility.TryParseHtmlString(swatch, out sample);
-                var rect = GUILayoutUtility.GetRect(26f, 24f, GUILayout.Width(26f));
-                var before = GUI.color; GUI.color = sample;
-                GUI.DrawTexture(rect, Texture2D.whiteTexture); GUI.color = before;
-                if (GUI.Button(rect, GUIContent.none, GUIStyle.none)) color = sample;
-            }
-            if (GUILayout.Button("ALEATORIO", buttonStyle)) color = UnityEngine.Random.ColorHSV(0f, 1f, 0.5f, 1f, 0.45f, 1f);
-            GUILayout.EndHorizontal();
-            if (color != old)
-            {
-                var selected = "#" + ColorUtility.ToHtmlStringRGB(color);
-                if (appearanceColorPart == 0) primaryColorText = selected;
-                else if (appearanceColorPart == 1) secondaryColorText = selected;
-                else lightColorText = selected;
-            }
-        }
-
-        private float DrawColorSlider(string channel, float value)
-        {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(channel, labelStyle, GUILayout.Width(20f));
-            var next = GUILayout.HorizontalSlider(value, 0f, 1f);
-            GUILayout.Label(Mathf.RoundToInt(next * 255f).ToString(), labelStyle, GUILayout.Width(36f));
-            GUILayout.EndHorizontal();
-            return next;
         }
 
         private void ApplyAppearancePreset(string primary, string secondary, string light, int glow)
@@ -1985,13 +1592,21 @@ namespace ULTRAKILL.Bloodlink.Core
             UpdateAppearanceConfig();
         }
 
+        private string parsedPrimaryColor, parsedSecondaryColor, parsedLightColor;
+        private int parsedGlowIntensity = -1;
         private void UpdateAppearanceConfig()
         {
-            if (primaryColorConfig == null) return;
-            if (primaryColorText != primaryColorConfig.Value) primaryColorConfig.Value = primaryColorText;
-            if (secondaryColorText != secondaryColorConfig.Value) secondaryColorConfig.Value = secondaryColorText;
-            if (lightColorText != lightColorConfig.Value) lightColorConfig.Value = lightColorText;
-            glowIntensityConfig.Value = Mathf.Clamp(glowIntensityConfig.Value, 0, 255);
+            // RGB dragging previews a draft. Do not save a config file or send
+            // draft appearance through the normal Update path on every frame.
+            if (primaryColorConfig == null || appearancePaletteEditing) return;
+            if (TerminalInputRules.IsRgb(primaryColorText) && primaryColorText != primaryColorConfig.Value) primaryColorConfig.Value = primaryColorText;
+            if (TerminalInputRules.IsRgb(secondaryColorText) && secondaryColorText != secondaryColorConfig.Value) secondaryColorConfig.Value = secondaryColorText;
+            if (TerminalInputRules.IsRgb(lightColorText) && lightColorText != lightColorConfig.Value) lightColorConfig.Value = lightColorText;
+            // Runs every frame; parsing is only for a palette that changed.
+            if (ReferenceEquals(parsedPrimaryColor, primaryColorConfig.Value) && ReferenceEquals(parsedSecondaryColor, secondaryColorConfig.Value) &&
+                ReferenceEquals(parsedLightColor, lightColorConfig.Value) && parsedGlowIntensity == glowIntensityConfig.Value) return;
+            parsedPrimaryColor = primaryColorConfig.Value; parsedSecondaryColor = secondaryColorConfig.Value; parsedLightColor = lightColorConfig.Value;
+            parsedGlowIntensity = glowIntensityConfig.Value = Mathf.Clamp(glowIntensityConfig.Value, 0, 255);
             localPrimaryColor = ParseAppearanceColor(primaryColorConfig.Value, PlayerAppearanceColor.DefaultPrimary);
             localSecondaryColor = ParseAppearanceColor(secondaryColorConfig.Value, PlayerAppearanceColor.DefaultSecondary);
             localLightColor = ParseAppearanceColor(lightColorConfig.Value, PlayerAppearanceColor.DefaultLight);
@@ -2004,42 +1619,17 @@ namespace ULTRAKILL.Bloodlink.Core
             return ColorUtility.TryParseHtmlString(html, out color) ? PlayerAppearanceColor.Pack(color) : fallback;
         }
 
-        private void DrawPlayerRoster()
-        {
-            GUILayout.Space(8f);
-            GUILayout.Label("SESSION ROSTER", sectionStyle);
-            foreach (var player in network.Players.Values.OrderBy(p => p.PlayerId))
-            {
-                var life = (player.MovementFlags & 4) != 0 ? "DEAD" : player.Health + " HP";
-                GUILayout.Label("#" + player.PlayerId + "  " + player.PlayerName + "   //   " + life, labelStyle);
-            }
-            if (spectator.IsActive) GUILayout.Label(spectator.Status, labelStyle);
-        }
-
-        private void DrawTextField(string label, ref string value, int maxLength, bool secret = false)
-        {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(label, labelStyle, GUILayout.Width(150f));
-            value = secret
-                ? GUILayout.PasswordField(value, '*', maxLength, textFieldStyle, GUILayout.Height(32f))
-                : GUILayout.TextField(value, maxLength, textFieldStyle, GUILayout.Height(32f));
-            GUILayout.EndHorizontal();
-        }
-
         private void EnsureMenuStyles()
         {
             if (panelStyle != null) return;
-            panelTexture = MakeMenuTexture(new Color(0.035f, 0.025f, 0.03f, 0.98f));
-            accentTexture = MakeMenuTexture(new Color(0.42f, 0.025f, 0.04f, 1f));
-            accentHoverTexture = MakeMenuTexture(new Color(0.68f, 0.035f, 0.055f, 1f));
-            fieldTexture = MakeMenuTexture(new Color(0.09f, 0.075f, 0.08f, 1f));
+            panelTexture = MakeMenuTexture(new Color(0.20f, 0.20f, 0.21f, 0.78f));
+            accentTexture = MakeMenuTexture(new Color(0.34f, 0.025f, 0.04f, 1f));
+            accentHoverTexture = MakeMenuTexture(Color.white);
             scrimTexture = MakeMenuTexture(new Color(0.015f, 0.01f, 0.015f, 0.72f));
             panelStyle = new GUIStyle(GUI.skin.box) { normal = { background = panelTexture }, border = new RectOffset(2, 2, 2, 2) };
             scrimStyle = new GUIStyle(GUI.skin.box) { normal = { background = scrimTexture }, border = new RectOffset(0, 0, 0, 0) };
-            titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 24, fontStyle = FontStyle.Bold, normal = { textColor = new Color(1f, 0.2f, 0.23f) } };
-            sectionStyle = new GUIStyle(GUI.skin.label) { fontSize = 14, fontStyle = FontStyle.Bold, normal = { textColor = new Color(1f, 0.38f, 0.36f) } };
-            labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 13, wordWrap = true, normal = { textColor = new Color(0.88f, 0.84f, 0.84f) } };
-            statusStyle = new GUIStyle(labelStyle) { wordWrap = true, clipping = TextClipping.Clip };
+            sectionStyle = new GUIStyle(GUI.skin.label) { fontSize = 14, fontStyle = FontStyle.Bold, normal = { textColor = new Color(1f, 0.25f, 0.3f) } };
+            labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 13, wordWrap = true, normal = { textColor = Color.white } };
             loadingStatusStyle = new GUIStyle(labelStyle)
             {
                 fontSize = 17,
@@ -2047,16 +1637,9 @@ namespace ULTRAKILL.Bloodlink.Core
                 alignment = TextAnchor.MiddleLeft,
                 normal = { textColor = Color.white }
             };
-            hudTextStyle = new GUIStyle(labelStyle)
-            {
-                fontSize = 12,
-                wordWrap = false,
-                clipping = TextClipping.Clip,
-                normal = { textColor = Color.white }
-            };
             buttonStyle = MakeButtonStyle(accentTexture, accentHoverTexture);
             selectedTabStyle = MakeButtonStyle(accentHoverTexture, accentHoverTexture);
-            textFieldStyle = new GUIStyle(GUI.skin.textField) { fontSize = 14, normal = { background = fieldTexture, textColor = Color.white }, focused = { background = fieldTexture, textColor = Color.white } };
+            selectedTabStyle.normal.textColor = Color.black;
         }
 
         private static float GetUiScale()
@@ -2075,8 +1658,8 @@ namespace ULTRAKILL.Bloodlink.Core
                 wordWrap = true,
                 alignment = TextAnchor.MiddleCenter,
                 normal = { background = normal, textColor = Color.white },
-                hover = { background = hover, textColor = Color.white },
-                active = { background = hover, textColor = Color.white }
+                hover = { background = hover, textColor = Color.black },
+                active = { background = hover, textColor = Color.black }
             };
         }
 
@@ -2090,163 +1673,26 @@ namespace ULTRAKILL.Bloodlink.Core
             return texture;
         }
 
-        private void StartHost()
-        {
-            try
-            {
-                EnableBackgroundExecution();
-                int port;
-                if (!int.TryParse(portText, out port)) throw new ArgumentException("Port must be a number.");
-                network.LobbyName = lobbyName;
-                SessionDifficulty = Mathf.Clamp(sessionDifficultyConfig.Value, 0, 4);
-                CooperativeMode = Mathf.Clamp(cooperativeModeConfig.Value, 0, 2);
-                SceneLoadPatch.ResetSession();
-                enemyProjectileSync.Reset();
-                activeTeamMarkers.Clear();
-                teamMarkerSequences.Clear();
-                teamMarkerRateLimiter.Clear();
-                nextTeamMarkerSequence = 0;
-                damageRequestSequences.Clear();
-                playerVitalsRequestSequences.Clear();
-                PlayerVitalsRequestAuthority.Reset();
-                damageRequestRateLimiter.Clear();
-            resyncRequestRateLimiter.Clear();
-                nextDamageRequestSequence = 0;
-                enemyExplosionSync.Reset();
-                doorStateSync.Reset();
-                weaponPickupSync.Reset();
-                ResetSecretBonusSession();
-                network.StartHost(port, maxPlayers, playerName, password, isPublic, bindAddress);
-                SessionDifficultyOverride.Apply(SessionDifficulty);
-            }
-            catch (Exception ex)
-            {
-                if (!network.IsRunning) RestoreBackgroundExecution();
-                status = "Host failed: " + ex.Message;
-                Logger.LogError(status);
-            }
-        }
-
-        private async void StartRelayHost()
-        {
-            relayStartPending = true;
-            try
-            {
-                EnableBackgroundExecution();
-                network.LobbyName = lobbyName;
-                SessionDifficulty = Mathf.Clamp(sessionDifficultyConfig.Value, 0, 4);
-                CooperativeMode = Mathf.Clamp(cooperativeModeConfig.Value, 0, 2);
-                SceneLoadPatch.ResetSession();
-                enemyProjectileSync.Reset();
-                enemyExplosionSync.Reset();
-                doorStateSync.Reset();
-                weaponPickupSync.Reset();
-                ResetSecretBonusSession();
-                await network.StartRelayHostAsync(relayProjectIdConfig.Value, maxPlayers, playerName);
-                SessionDifficultyOverride.Apply(SessionDifficulty);
-                status = "Relay room ready. Share code: " + network.RelayJoinCode;
-            }
-            catch (Exception ex)
-            {
-                if (!network.IsRunning) RestoreBackgroundExecution();
-                status = "Relay host failed: " + ex.Message;
-                Logger.LogError(status + Environment.NewLine + ex);
-            }
-            finally { relayStartPending = false; }
-        }
-
-        private async void StartRelayClient()
-        {
-            try
-            {
-                EnableBackgroundExecution();
-                SceneLoadPatch.ResetSession();
-                damageRequestSequences.Clear();
-                playerVitalsRequestSequences.Clear();
-                PlayerVitalsRequestAuthority.Reset();
-                damageRequestRateLimiter.Clear();
-            resyncRequestRateLimiter.Clear();
-                nextDamageRequestSequence = 0;
-                enemyProjectileSync.Reset();
-                enemyExplosionSync.Reset();
-                doorStateSync.Reset();
-                weaponPickupSync.Reset();
-                ResetSecretBonusSession();
-                await network.StartRelayClientAsync(relayProjectIdConfig.Value, relayJoinCode, playerName);
-                status = "Connecting through Unity Relay...";
-            }
-            catch (Exception ex)
-            {
-                if (!network.IsRunning) RestoreBackgroundExecution();
-                status = "Relay join failed: " + ex.Message;
-                Logger.LogError(status + Environment.NewLine + ex);
-            }
-        }
-
-        private void StartClient()
-        {
-            try
-            {
-                EnableBackgroundExecution();
-                int port;
-                if (!int.TryParse(portText, out port)) throw new ArgumentException("Port must be a number.");
-                SceneLoadPatch.ResetSession();
-                damageRequestSequences.Clear();
-                playerVitalsRequestSequences.Clear();
-                PlayerVitalsRequestAuthority.Reset();
-                damageRequestRateLimiter.Clear();
-            resyncRequestRateLimiter.Clear();
-                nextDamageRequestSequence = 0;
-                enemyProjectileSync.Reset();
-                enemyExplosionSync.Reset();
-                doorStateSync.Reset();
-                weaponPickupSync.Reset();
-                ResetSecretBonusSession();
-                network.StartClient(address, port, playerName, password);
-            }
-            catch (Exception ex)
-            {
-                if (!network.IsRunning) RestoreBackgroundExecution();
-                status = "Connect failed: " + ex.Message;
-                Logger.LogError(status);
-            }
-        }
-
-        private void DiscoverLan()
-        {
-            try
-            {
-                EnableBackgroundExecution();
-                int port;
-                if (!int.TryParse(portText, out port)) throw new ArgumentException("Port must be a number.");
-                network.DiscoverLan(port);
-            }
-            catch (Exception ex)
-            {
-                if (!network.IsRunning) RestoreBackgroundExecution();
-                status = "LAN search failed: " + ex.Message;
-                Logger.LogError(status);
-            }
-        }
-
-        private void JoinLobby(DiscoveredLobby lobby)
-        {
-            try
-            {
-                EnableBackgroundExecution();
-                network.JoinDiscovered(lobby, playerName, password);
-            }
-            catch (Exception ex)
-            {
-                if (!network.IsRunning) RestoreBackgroundExecution();
-                status = "Join failed: " + ex.Message;
-                Logger.LogError(status);
-            }
-        }
-
+private bool previouslyConnected;
         private void OnNetworkStatus(string message)
         {
             status = message;
+            var disconnectedSession = previouslyConnected && !network.IsConnected;
+            if (!previouslyConnected && network.IsConnected && !network.IsHost && localPlayer != null && localPlayer.dead)
+                reviveHoldUntil = Time.unscaledTime + 3f;
+            previouslyConnected = network.IsConnected;
+            if (disconnectedSession)
+            {
+                CyberGrindSync.Reset();
+                // IDs/revisions belong to one session, even when the next lobby
+                // uses this same already-loaded scene. Do not retain tombstones
+                // or frame numbers that reject a new host's low sequence values.
+                enemySync.ResetForLevel();
+                damageRequestSequences.Clear(); pendingDamage.Clear();
+                SceneLoadPatch.ResetSession();
+                RoomStreaming.RestoreOwnRooms();
+                ResetSharedWorld();
+            }
             if (!network.IsHost && !network.IsConnected) SessionDifficultyOverride.Clear();
             if (!network.IsConnected)
             {
@@ -2255,6 +1701,8 @@ namespace ULTRAKILL.Bloodlink.Core
                 automaticResyncsRemaining = 0;
                 pendingLocalVitals = null;
                 pendingSceneVitalsReset = false;
+                pendingClientSecretBonus = null; pendingClientSecretBonusKey = "";
+                SecretMissionSync.Reset();
                 enemyProjectileSync.Reset();
                 enemyExplosionSync.Reset();
                 doorStateSync.Reset();
@@ -2265,30 +1713,108 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void OnPlayerJoined(PlayerSnapshot player)
         {
-            if (network.IsHost) network.SendToPlayer(player.PlayerId, MessageType.SessionRules, new[] { (byte)(FriendlyFireEnabled ? 1 : 0) });
+            AddSystemChat("join:" + player.PlayerId, player.PlayerName + " joined the room.", player.PlayerName + " entrou na sala.");
+            if (network.IsHost) network.SendToPlayer(player.PlayerId, MessageType.PlayerMovementRule, PlayerMovementRuleCodec.Encode(TerminalPlayerSpeed));
+            if (network.IsHost) network.SendToPlayer(player.PlayerId, MessageType.SessionRules, CurrentTerminalSessionRules());
             Logger.LogInfo($"Player joined: #{player.PlayerId} {player.PlayerName}");
-            if (network.IsHost && !SceneLoadPatch.SendPrepareToJoiningPlayer(player.PlayerId) && !string.IsNullOrEmpty(SceneHelper.CurrentScene))
+            if (partyRestartInProgress || partyReloadFromStart) return;
+            if (network.IsHost && !SceneLoadPatch.SendPrepareToJoiningPlayer(player.PlayerId) &&
+                !string.IsNullOrEmpty(SceneHelper.CurrentScene))
                 network.SendToPlayer(player.PlayerId, MessageType.JoinSessionState,
                     JoinSessionStateCodec.Encode(SceneHelper.CurrentScene, (byte)SessionDifficulty));
         }
 
+        private void SendJoinSection(string section, Action send)
+        {
+            try { send(); }
+            catch (Exception error) { Logger.LogWarning("Join snapshot section " + section + " failed; allowing scene START and subsequent resync: " + error); }
+        }
         internal void SendInitialEnemySnapshot(uint playerId)
         {
-            enemySync.SendFullSnapshotToPlayer(network, playerId);
-            enemyProjectileSync.SendCurrentToPlayer(network, playerId);
-            doorStateSync.SendCurrentToPlayer(network, playerId);
-            worldObjectSync.SendCurrentToPlayer(network, playerId);
-            sceneObjectStateSync.SendCurrentToPlayer(network, playerId);
-            ItemSync.SendCurrent(network, playerId);
-            LevelProgressionCoordinator.SendCurrentToPlayer(network, playerId);
-            if (network.IsHost)
-                foreach (var bonus in collectedSecretBonuses)
-                    network.SendToPlayer(playerId, MessageType.BonusPickup, BonusPickupCodec.EncodeRelay(bonus));
+            foreach (var section in JoinSections(playerId)) SendJoinSection(section.Key, section.Value);
+        }
+
+        private IEnumerable<KeyValuePair<string, Action>> JoinSections(uint playerId)
+        {
+            // First: a returning player who is revived stands up at this checkpoint.
+            yield return new KeyValuePair<string, Action>("checkpoint", () => SendCurrentCheckpointToPlayer(playerId, SceneHelper.CurrentScene));
+            yield return new KeyValuePair<string, Action>("rooms", () => RoomStreaming.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("chess", () => MuseumChessSession.SendCurrent(this, playerId));
+            yield return new KeyValuePair<string, Action>("encounter", () => EncounterRecovery.SendCurrent(this, playerId));
+            yield return new KeyValuePair<string, Action>("enemies", () => enemySync.SendFullSnapshotToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("fraud attack presentation", () => FraudAttackSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("player projectiles", () => PlayerProjectileSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("gasoline", () => FireSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("minigames", () => MinigameSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("projectiles", () => enemyProjectileSync.SendCurrentToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("doors", () => doorStateSync.SendCurrentToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("breakables", () => worldObjectSync.SendCurrentToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("scene objects", () => sceneObjectStateSync.SendCurrentToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("items", () => ItemSync.SendCurrent(network, playerId));
+            yield return new KeyValuePair<string, Action>("campaign rewards", () => weaponPickupSync.SendAvailable(network, playerId));
+            yield return new KeyValuePair<string, Action>("Cyber Grind arena", () => CyberGrindSync.SendCurrent(network, playerId));
+            yield return new KeyValuePair<string, Action>("progression", () => LevelProgressionCoordinator.SendCurrentToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("mechanisms", () => NativeMechanisms.SendCurrent(network, playerId));
+            yield return new KeyValuePair<string, Action>("trams", () => TramSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("puzzles", () => SharedPuzzleSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("blood fillers", () => BloodFillerSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("coin mechanisms", () => CoinMechanismSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("world mechanism internals", () => WorldMechanismSync.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("secret missions", () => SecretMissionSync.SendCurrentToPlayer(network, playerId));
+            yield return new KeyValuePair<string, Action>("v2 chase exit", () => V2ChaseExitRelay.SendCurrent(playerId));
+            yield return new KeyValuePair<string, Action>("level exit", () => LevelExitCoordinator.SendCurrent(playerId, this));
+            yield return new KeyValuePair<string, Action>("secret bonuses", () =>
+            {
+                if (network.IsHost)
+                    foreach (var bonus in collectedSecretBonuses)
+                        network.SendToPlayer(playerId, MessageType.BonusPickup, BonusPickupCodec.EncodeRelay(bonus));
+            });
+        }
+
+        // A client resync request used to serialize the whole world in one host
+        // frame (150-280 ms spikes). Send it one section per frame instead.
+        private readonly Queue<KeyValuePair<uint, IEnumerator<KeyValuePair<string, Action>>>> pendingResyncs =
+            new Queue<KeyValuePair<uint, IEnumerator<KeyValuePair<string, Action>>>>();
+        private void QueueWorldResync(uint playerId)
+        {
+            foreach (var queued in pendingResyncs) if (queued.Key == playerId) return;
+            pendingResyncs.Enqueue(new KeyValuePair<uint, IEnumerator<KeyValuePair<string, Action>>>(playerId, JoinSections(playerId).GetEnumerator()));
+        }
+        private readonly JoinBaselineQueue joinBaselines = new JoinBaselineQueue();
+        internal void QueueInitialSnapshot(uint playerId, Func<bool> wanted, Action finished) => joinBaselines.Add(playerId, JoinSections(playerId), wanted, finished);
+        private void PumpJoinBaselines()
+        {
+            if (joinBaselines.Count == 0) return;
+            if (!network.IsHost || !network.IsConnected) { joinBaselines.Clear(); return; }
+            joinBaselines.Pump(network.Players.ContainsKey, SendJoinSection, FrameWorkBudget.Start(3, 1));
+        }
+        private void PumpWorldResyncs()
+        {
+            PumpJoinBaselines();
+            if (pendingResyncs.Count == 0) return;
+            if (!network.IsHost || !network.IsConnected) { pendingResyncs.Clear(); return; }
+            var current = pendingResyncs.Peek();
+            if (!network.Players.ContainsKey(current.Key) || !current.Value.MoveNext()) { pendingResyncs.Dequeue(); return; }
+            SendJoinSection(current.Value.Current.Key, current.Value.Current.Value);
         }
 
         internal void ApplyInitialEnemySnapshot()
         {
             enemySync.ApplyJoinSnapshot();
+        }
+
+        internal void ForgetAppliedRoomState(List<string> roomPaths)
+        { if (!network.IsHost) sceneObjectStateSync.ForgetApplied(roomPaths); }
+
+        internal void InvalidateNativeRoomDiscovery()
+        {
+            SceneIndex.MarkStale();
+            enemySync.InvalidateSceneCandidates();
+            sceneObjectStateSync.InvalidateDiscovery();
+            NativeMechanisms.InvalidateDiscovery();
+            weaponPickupSync.InvalidateDiscovery();
+            RoomStreaming.InvalidateDiscovery();
+            WorldMechanismSync.InvalidateDiscovery();
         }
 
         internal void SendCurrentCheckpointToPlayer(uint playerId, string sceneName)
@@ -2306,10 +1832,28 @@ namespace ULTRAKILL.Bloodlink.Core
             string objectPath;
             byte componentIndex;
             if (!SceneObjectIdentity.TryBuild(bonus, out sceneName, out objectPath, out componentIndex)) return false;
+            var location = new SecretBonusLocation(sceneName, objectPath, componentIndex, bonus.secretNumber);
+            pendingClientSecretBonus = location;
+            pendingClientSecretBonusKey = SecretBonusKey(location);
+            pendingClientSecretBonusNextAt = Time.unscaledTime + 1f;
+            pendingClientSecretBonusExpiresAt = Time.unscaledTime + 12f;
+            return SendSecretBonusRequest(location);
+        }
+        private bool SendSecretBonusRequest(SecretBonusLocation location)
+        {
             nextSecretBonusSequence++;
             if (nextSecretBonusSequence == 0) nextSecretBonusSequence = 1;
-            var location = new SecretBonusLocation(sceneName, objectPath, componentIndex, bonus.secretNumber);
             return network.SendToHost(MessageType.BonusPickupRequest, BonusPickupCodec.EncodeRequest(nextSecretBonusSequence, location));
+        }
+        private void RetryClientSecretBonusRequest()
+        {
+            if (network.IsHost || network.IsConnected == false || pendingClientSecretBonus == null) return;
+            if (Time.unscaledTime >= pendingClientSecretBonusExpiresAt ||
+                !SceneObjectIdentity.IsCurrentScene(pendingClientSecretBonus.SceneName))
+            { pendingClientSecretBonus = null; pendingClientSecretBonusKey = ""; return; }
+            if (Time.unscaledTime < pendingClientSecretBonusNextAt) return;
+            pendingClientSecretBonusNextAt = Time.unscaledTime + 1f;
+            SendSecretBonusRequest(pendingClientSecretBonus);
         }
 
         internal void NotifyHostSecretBonusPickedUp(SecretBonusLocation location)
@@ -2332,7 +1876,11 @@ namespace ULTRAKILL.Bloodlink.Core
             if (!secretBonusRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
             if (!secretBonusSequences.TryAccept(senderId, request.Sequence)) return;
             var bonus = SceneObjectIdentity.Resolve<Bonus>(location.SceneName, location.ObjectPath, location.ComponentIndex);
-            if (bonus == null || bonus.ghost || bonus.superCharge || bonus.secretNumber != location.SecretNumber) return;
+            // StatsManager assigns secretNumber by FindObjectsOfType order at
+            // runtime. The stable hierarchy path is the cross-client identity;
+            // comparing the dynamic number can reject a valid soul orb on a
+            // client whose object enumeration order differs.
+            if (bonus == null || bonus.ghost || bonus.superCharge || bonus.secretNumber < 0) return;
             if (SecretBonusReplicationPatch.IsActivated(bonus)) return;
             if ((bonus.transform.position - player.Position).sqrMagnitude > 900f) return;
             var playerCollider = GetLocalPlayerCollider();
@@ -2347,6 +1895,8 @@ namespace ULTRAKILL.Bloodlink.Core
             var location = BonusPickupCodec.DecodeRelay(payload);
             if (!SceneObjectIdentity.IsCurrentScene(location.SceneName)) return;
             var key = SecretBonusKey(location);
+            if (pendingClientSecretBonus != null && pendingClientSecretBonusKey == key)
+            { pendingClientSecretBonus = null; pendingClientSecretBonusKey = ""; }
             if (!TryApplySecretBonusPickup(location))
                 pendingSecretBonusRelays[key] = new PendingSecretBonus { Location = location, ExpiresAt = Time.unscaledTime + 15f };
             else
@@ -2358,7 +1908,7 @@ namespace ULTRAKILL.Bloodlink.Core
             if (localPlayer == null || localPlayer.dead) return false;
             var bonus = SceneObjectIdentity.Resolve<Bonus>(location.SceneName, location.ObjectPath, location.ComponentIndex);
             if (bonus == null) return false;
-            if (bonus.ghost || bonus.superCharge || bonus.secretNumber != location.SecretNumber) return true;
+            if (bonus.ghost || bonus.superCharge || bonus.secretNumber < 0) return true;
             if (SecretBonusReplicationPatch.IsActivated(bonus)) return true;
             var playerCollider = GetLocalPlayerCollider();
             if (playerCollider == null) return false;
@@ -2381,7 +1931,9 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private static string SecretBonusKey(SecretBonusLocation location)
         {
-            return location.SceneName + ":" + location.ObjectPath + ":" + location.ComponentIndex + ":" + location.SecretNumber;
+            // StatsManager numbering can differ between clients, so pending
+            // relay matching uses only the stable scene identity.
+            return location.SceneName + ":" + location.ObjectPath + ":" + location.ComponentIndex;
         }
 
         private static Collider GetLocalPlayerCollider()
@@ -2407,19 +1959,33 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void ResetSecretBonusSession()
         {
+            MuseumChessSession.Reset();
+            EncounterRecovery.Reset();
+            LevelExitCoordinator.Reset();
+            WaveIntegrityVerifier.Reset();
             ItemSync.Reset();
+            NativeMechanisms.Reset();
             worldObjectSync.Reset();
             sceneObjectStateSync.Reset();
-            worldAudioSync.Reset();
+            worldAudioSync.Reset(); SpawnedSoundSync.Reset();
             secretBonusSequences.Clear();
             secretBonusRateLimiter.Clear();
             collectedSecretBonuses.Clear();
             pendingSecretBonusRelays.Clear();
+            pendingClientSecretBonus = null; pendingClientSecretBonusKey = "";
+            SecretMissionSync.Reset();
             nextSecretBonusSequence = 0;
         }
 
         private void OnPlayerLeft(uint id)
         {
+            cheatGod.Remove(id); cheatNoclip.Remove(id); cheatFly.Remove(id); cheatRate.Remove(id);
+            ForgetVoice(id); replaySharedViews.Remove(id);
+            WorldInputSync.Forget(id);
+            SharedHookEvents.Forget(id);
+            RoomStreaming.Forget(id);
+            AddSystemChat("leave:" + id, "A player left the room.", "Um player saiu da sala.");
+            terminalSteamIds.Remove(id);
             EnemyMeleeSync.ForgetPlayer(id);
             resyncRequestRateLimiter.Remove(id);
             sceneObjectStateSync.OnPlayerLeft(id);
@@ -2427,33 +1993,117 @@ namespace ULTRAKILL.Bloodlink.Core
             pendingRemoteAnimations.Remove(id);
             SceneLoadPatch.OnPlayerLeft(id);
             LevelProgressionCoordinator.ForgetPlayer(id);
+            NativeMechanisms.Forget(id);
             activeTeamMarkers.RemoveAll(marker => marker.OwnerPlayerId == id);
             teamMarkerRateLimiter.Remove(id);
             teamMarkerSequences.Remove(id);
-            fireRateLimiter.Remove(id);
+            fireRateLimiter.Remove(id); weaponEffectRateLimiter.Remove(id);
             animationRateLimiter.Remove(id);
-            coinProjectileRateLimiter.Remove(id);
-            nailProjectileRateLimiter.Remove(id);
-            rocketProjectileRateLimiter.Remove(id);
+            PlayerProjectileSync.RemovePlayer(id); SprayProjectileSync.RemovePlayer(id); FireSync.RemovePlayer(id); MinigameSync.RemovePlayer(id);
             worldAudioSync.RemovePlayer(id);
             damageRequestSequences.Remove(id);
             playerVitalsRequestSequences.Remove(id);
             PlayerVitalsRequestAuthority.ForgetPlayer(id);
+            playerRewards.Forget(id);
             damageRequestRateLimiter.Remove(id);
             playerVitalsRateLimiter.Remove(id);
             secretBonusSequences.Remove(id);
             secretBonusRateLimiter.Remove(id);
+            traversalClaimSequences.Remove(id);
+            traversalClaimRateLimiter.Remove(id);
+            SecretMissionSync.Forget(id);
+            SceneChangeAuthority.Forget(id);
             doorStateSync.RemovePlayer(id);
             enemyProjectileSync.RemovePlayer(id);
             weaponPickupSync.RemovePlayer(id);
             Logger.LogInfo($"Player left: #{id}");
         }
 
+        private void OnMeasuredNetworkMessage(uint senderId, MessageType type, byte[] payload)
+        {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { OnNetworkMessage(senderId, type, payload); }
+            finally { PerformanceTrace.NoteMessage(type, System.Diagnostics.Stopwatch.GetTimestamp() - started); }
+        }
+
         private void OnNetworkMessage(uint senderId, MessageType type, byte[] payload)
         {
             try
             {
-                if (type == MessageType.DamageRequest && network.IsHost)
+                if (type == MessageType.PartyRestart) { ReceivePartyRestart(senderId, payload); return; }
+                if (type == MessageType.RestartRequest) { ReceiveMenuRestart(senderId, payload); return; }
+                if (partyRestartInProgress && !WorldEpochPolicy.IsSessionControl(type)) return;
+                if (type == MessageType.MechanismRequest) NativeMechanisms.ReceiveRequest(senderId,payload,network);
+                else if (type == MessageType.MechanismState) NativeMechanisms.Receive(senderId,payload,network);
+                else if (type == MessageType.PlayerMovementRule && !network.IsHost && senderId == 1)
+                {
+                    terminalRemoteSpeed = PlayerMovementRuleCodec.Decode(payload);
+                    UpdateTerminalMovementRule();
+                }
+                else if (type == MessageType.PlayerProfile)
+                    ReceiveTerminalProfile(senderId, payload);
+                else if (type == MessageType.Kicked && !network.IsHost && senderId == 1)
+                {
+                    DisconnectSession();
+                    status = "The host removed you from the room.";
+                }
+                else if (type == MessageType.PlayerBlood)
+                    ReceivePlayerBlood(senderId, payload);
+                else if (type == MessageType.ChessArrival)
+                    ReceiveChessArrival(senderId, payload);
+                else if (type == MessageType.ChessSession)
+                    MuseumChessSession.Receive(senderId, payload, this);
+                else if (type == MessageType.LevelExit)
+                    LevelExitCoordinator.Receive(senderId, payload, this);
+                else if (type == MessageType.TramState)
+                    TramSync.Receive(senderId, payload);
+                else if (type == MessageType.TramCommand)
+                    TramSync.ReceiveCommand(senderId, payload);
+                else if (type == MessageType.WorldMechanismState)
+                    WorldMechanismSync.Receive(senderId, payload);
+                else if (type == MessageType.NativeEventRelay)
+                    NativeEventRelay.Receive(senderId, payload);
+                else if (type == MessageType.HookEventRequest)
+                    SharedHookEvents.Receive(senderId, payload);
+                else if (type == MessageType.PlayerStatus && !network.IsHost && senderId == 1)
+                    ReceivePlayerStatus(payload);
+                else if (type == MessageType.PlayerProjectile)
+                    PlayerProjectileSync.Receive(senderId, payload);
+                else if (type == MessageType.Fire)
+                    FireSync.Receive(senderId, payload);
+                else if (type == MessageType.Minigame)
+                    MinigameSync.Receive(senderId, payload);
+                else if (type == MessageType.SprayProjectile)
+                    SprayProjectileSync.Receive(senderId, payload);
+                else if (type == MessageType.FraudAttackState)
+                    FraudAttackSync.Receive(senderId, payload);
+                else if(type==MessageType.WaveParryRequest&&network.IsHost)
+                    FraudAttackSync.HandleWaveParry(senderId,payload);
+                else if (type == MessageType.TraversalClaim && network.IsHost)
+                    HandleTraversalClaim(senderId, payload);
+                else if (type == MessageType.PrimeAttackEffect)
+                    PrimeAttackEffectSync.Receive(senderId, payload);
+                else if (type == MessageType.PhysicalShockwave)
+                    PhysicalShockwaveSync.Receive(senderId, payload);
+                else if (type == MessageType.PuzzleRequest)
+                    SharedPuzzleSync.Receive(senderId, payload, true);
+                else if (type == MessageType.PuzzleState)
+                    SharedPuzzleSync.Receive(senderId, payload, false);
+                else if (type == MessageType.BloodFillerState)
+                    BloodFillerSync.Receive(senderId, payload);
+                else if (type == MessageType.CoinMechanismRequest)
+                    CoinMechanismSync.Receive(senderId, payload, true);
+                else if (type == MessageType.CoinMechanismCommit)
+                    CoinMechanismSync.Receive(senderId, payload, false);
+                else if (type == MessageType.ManualRecoveryRequest && network.IsHost)
+                    EncounterRecovery.ReceiveManualRequest(senderId, payload, this);
+                else if (type == MessageType.EncounterRecovery && !network.IsHost && senderId == 1)
+                    EncounterRecovery.Receive(payload, this);
+                else if (type == MessageType.V2ChaseExit)
+                    V2ChaseExitRelay.Receive(senderId, payload);
+                else if (type == MessageType.ChatMessage)
+                    ReceiveNetworkChat(senderId, payload);
+                else if (type == MessageType.DamageRequest && network.IsHost)
                     DamageRequestAuthority.Apply(senderId, payload, network, enemySync, damageRequestSequences, damageRequestRateLimiter);
                 else if (type == MessageType.EnemySnapshot && !network.IsHost && senderId == 1)
                     enemySync.ReceiveSnapshotBatch(payload);
@@ -2467,7 +2117,10 @@ namespace ULTRAKILL.Bloodlink.Core
                 {
                     byte[] parryResult;
                     if (enemyProjectileSync.TryAuthorizeParry(senderId, payload, network, out parryResult))
+                    {
+                        ConfirmPredictedParry(senderId);
                         network.BroadcastReliable(MessageType.EnemyProjectileParryResult, parryResult);
+                    }
                 }
                 else if (type == MessageType.EnemyProjectileParryResult && !network.IsHost && senderId == 1)
                     enemyProjectileSync.ReceiveParryResult(payload);
@@ -2485,12 +2138,26 @@ namespace ULTRAKILL.Bloodlink.Core
                     sceneObjectStateSync.HandleRequest(senderId, payload, network);
                 else if (type == MessageType.SceneObjectState && !network.IsHost && senderId == 1)
                     sceneObjectStateSync.Receive(payload, network);
+                else if ((type == MessageType.WorldInputRequest && network.IsHost) || (type == MessageType.WorldInputCommit && !network.IsHost && senderId == 1)) WorldInputSync.Receive(senderId, payload, network);
+                else if (type == MessageType.RoomStreamRequest && network.IsHost) RoomStreaming.ReceiveRequest(senderId, payload);
+                else if (type == MessageType.RoomStreamState && !network.IsHost && senderId == 1) RoomStreaming.ReceiveState(payload);
+                else if (type == MessageType.ReplayCamera) ReceiveReplayView(senderId, payload);
+                else if (type == MessageType.NextDestination && !network.IsHost && senderId == 1) ReceiveNextDestination(payload);
+                else if (type == MessageType.SceneChangeRequest && network.IsHost) SceneChangeAuthority.ReceiveRequest(senderId, payload, network);
+                else if (type == MessageType.ArenaReleased && !network.IsHost && senderId == 1) ReceiveArenaReleased(payload);
+                else if (type == MessageType.CheatRequest) ReceiveSlash(senderId, payload, false);
+                else if (type == MessageType.CheatReply) ReceiveSlash(senderId, payload, true);
+                else if (type == MessageType.Voice) ReceiveVoice(senderId, payload);
+                else if (type == MessageType.PropForceRequest && network.IsHost)
+                    sceneObjectStateSync.ReceiveForce(senderId, payload, network);
+                else if (type == MessageType.EnemyVisualState && !network.IsHost && senderId == 1)
+                    enemySync.ReceiveVisualState(payload);
                 else if (type == MessageType.ItemRequest && network.IsHost)
                     ItemSync.ReceiveRequest(senderId, payload, network);
                 else if (type == MessageType.ItemState && !network.IsHost && senderId == 1)
                     ItemSync.Receive(payload, network);
                 else if (type == MessageType.ResyncRequest && network.IsHost && payload.Length == 0 && network.Players.ContainsKey(senderId) && resyncRequestRateLimiter.TryAccept(senderId, Time.unscaledTime))
-                    SendInitialEnemySnapshot(senderId);
+                    QueueWorldResync(senderId);
                 else if (type == MessageType.WorldAudio && network.IsHost)
                     worldAudioSync.TryRelay(senderId, payload, network, Time.unscaledTime);
                 else if (type == MessageType.WorldAudio && !network.IsHost && senderId == 1)
@@ -2503,6 +2170,10 @@ namespace ULTRAKILL.Bloodlink.Core
                 }
                 else if (type == MessageType.WeaponPickupGrant && !network.IsHost && senderId == 1)
                     weaponPickupSync.ReceiveGrant(payload);
+                else if (type == MessageType.WeaponPickupAvailability && !network.IsHost && senderId == 1)
+                    weaponPickupSync.ReceiveAvailable(payload, network);
+                else if (type == MessageType.CyberGrindState && !network.IsHost && senderId == 1)
+                    CyberGrindSync.Receive(payload);
                 else if (type == MessageType.LevelTransition && !network.IsHost)
                     SceneLoadPatch.ReceiveHostTransition(senderId, payload);
                 else if (type == MessageType.LevelTransition && network.IsHost)
@@ -2512,8 +2183,15 @@ namespace ULTRAKILL.Bloodlink.Core
                     var joinState = JoinSessionStateCodec.DecodeState(payload);
                     SceneLoadPatch.ReceiveJoinSessionState(joinState.SceneName, joinState.Difficulty);
                 }
-                else if (type == MessageType.SessionRules && !network.IsHost && senderId == 1 && payload.Length == 1 && payload[0] <= 1)
-                    remoteFriendlyFire = payload[0] == 1;
+                else if (type == MessageType.SessionRules && !network.IsHost && senderId == 1)
+                {
+                    var rules = SessionRulesCodec.Decode(payload);
+                    remoteFriendlyFire = rules.FriendlyFire;
+                    SessionDifficulty = rules.Difficulty;
+                    CooperativeMode = rules.CooperativeMode;
+                    maxPlayers = rules.PlayerLimit; isPublic = rules.IsPublic;
+                    lobbyName = rules.RoomName; startMissionNumber = rules.Mission; remoteGameMode = rules.GameMode;
+                }
                 else if (type == MessageType.EnemyPresence && !network.IsHost && senderId == 1 && network.SceneSnapshotSyncReady)
                     enemySync.ReceivePresence(payload);
                 else if (type == MessageType.CheckpointEvent && network.IsHost)
@@ -2530,8 +2208,8 @@ namespace ULTRAKILL.Bloodlink.Core
                     HandleWeaponFire(senderId, payload);
                 else if (type == MessageType.WeaponFire && !network.IsHost && senderId == 1)
                 {
-                    var fire = WeaponFireCodec.DecodeRelay(payload);
-                    if (fire.OwnerPlayerId != network.LocalPlayerId) PlayRemoteWeaponFire(fire.OwnerPlayerId, fire);
+                    var record = WeaponFireCodec.DecodeRelayRecord(payload);
+                    if (record.OwnerPlayerId != network.LocalPlayerId) PlayRemoteWeaponEffect(record);
                 }
                 else if (type == MessageType.PlayerAnimation && network.IsHost)
                     HandlePlayerAnimation(senderId, payload);
@@ -2539,27 +2217,6 @@ namespace ULTRAKILL.Bloodlink.Core
                 {
                     var animation = PlayerAnimationCodec.DecodeRelay(payload);
                     if (animation.OwnerPlayerId != network.LocalPlayerId) PlayRemotePlayerAnimation(animation.OwnerPlayerId, animation);
-                }
-                else if (type == MessageType.CoinProjectile && network.IsHost)
-                    HandleCoinProjectile(senderId, payload);
-                else if (type == MessageType.CoinProjectile && !network.IsHost && senderId == 1)
-                {
-                    var coin = CoinProjectileCodec.DecodeRelay(payload);
-                    if (coin.OwnerPlayerId != network.LocalPlayerId) PlayRemoteCoinProjectile(coin);
-                }
-                else if (type == MessageType.NailProjectile && network.IsHost)
-                    HandleNailProjectile(senderId, payload);
-                else if (type == MessageType.NailProjectile && !network.IsHost && senderId == 1)
-                {
-                    var projectile = NailProjectileCodec.DecodeRelay(payload);
-                    if (projectile.OwnerPlayerId != network.LocalPlayerId) PlayRemoteNailProjectile(projectile);
-                }
-                else if (type == MessageType.RocketProjectile && network.IsHost)
-                    HandleRocketProjectile(senderId, payload);
-                else if (type == MessageType.RocketProjectile && !network.IsHost && senderId == 1)
-                {
-                    var projectile = RocketProjectileCodec.DecodeRelay(payload);
-                    if (projectile.OwnerPlayerId != network.LocalPlayerId) PlayRemoteRocketProjectile(projectile);
                 }
                 else if (type == MessageType.PlayerVitalsRequest && network.IsHost)
                     HandlePlayerVitalsRequest(senderId, payload);
@@ -2571,6 +2228,10 @@ namespace ULTRAKILL.Bloodlink.Core
                     HandleSecretBonusPickupRequest(senderId, payload);
                 else if (type == MessageType.BonusPickup && !network.IsHost && senderId == 1)
                     ReceiveSecretBonusPickup(payload);
+                else if (type == MessageType.SecretMissionRequest && network.IsHost)
+                    SecretMissionSync.ReceiveRequest(senderId, payload, network);
+                else if (type == MessageType.SecretMissionUnlock && !network.IsHost && senderId == 1)
+                    SecretMissionSync.ReceiveUnlock(senderId, payload, network);
             }
             catch (Exception ex)
             {
@@ -2588,7 +2249,9 @@ namespace ULTRAKILL.Bloodlink.Core
             }
         }
 
-        public void NotifyLocalWeaponFire(byte fireKind)
+        public void NotifyLocalWeaponFire(byte fireKind) { NotifyLocalWeaponFire(fireKind, 0, false, Vector3.zero); }
+
+        public void NotifyLocalWeaponFire(byte fireKind, byte detail, bool hasPoint, Vector3 point)
         {
             if (!network.IsConnected || localPlayer == null || localPlayer.dead) return;
             var aimRotation = localPlayer.cc != null && localPlayer.cc.cam != null
@@ -2597,29 +2260,81 @@ namespace ULTRAKILL.Bloodlink.Core
             var gun = MonoSingleton<GunControl>.Instance;
             if (gun == null || gun.currentWeapon == null) return;
             var slot = WeaponInventoryPolicy.ToNetworkSlot(gun.currentSlotIndex);
-            var variation = (byte)Mathf.Clamp(gun.currentVariationIndex, 0, 7);
+            var variation = NativeWeapon.CurrentVariation(gun);
             if (!WeaponFireCodec.IsValidWeaponFire(slot, fireKind)) return;
             var identifier = gun.currentWeapon.GetComponent<WeaponIdentifier>();
             var alternate = identifier != null && identifier.alternateVersion;
-            var payload = WeaponFireCodec.Encode(slot, variation, fireKind, aimRotation, alternate);
+            var fire = new WeaponFireEvent { WeaponSlot = slot, WeaponVariation = variation, FireKind = fireKind, AimRotation = aimRotation,
+                WeaponAlternate = alternate, Detail = (byte)Mathf.Min(detail, WeaponFireCodec.MaximumDetail), HasPoint = hasPoint, Point = hasPoint ? point : Vector3.zero };
+            RecordReplayFire(network.LocalPlayerId, fire);
+            if (network.IsHost && network.Players.Count <= 1) return;
+            byte[] payload;
+            try { payload = WeaponFireCodec.Encode(fire); }
+            catch (ArgumentException) { return; }
             if (network.IsHost)
             {
-                ApplyFriendlyFire(network.LocalPlayerId, new WeaponFireEvent { WeaponSlot = slot, WeaponVariation = variation, FireKind = fireKind, AimRotation = aimRotation });
-                network.BroadcastUnreliable(MessageType.WeaponFire, WeaponFireCodec.EncodeRelay(network.LocalPlayerId,
-                    slot, variation, fireKind, aimRotation, alternate));
+                ApplyFriendlyFire(network.LocalPlayerId, fire);
+                network.BroadcastUnreliable(MessageType.WeaponFire, WeaponFireCodec.EncodeRelay(network.LocalPlayerId, fire));
             }
             else
             {
-                if (FriendlyFireEnabled) network.SendToHost(MessageType.WeaponFire, payload);
-                else network.SendUnreliableToHost(MessageType.WeaponFire, payload);
+                network.SendToHost(MessageType.WeaponFire, payload);
             }
         }
 
-        internal void NotifyLocalWorldAudio(AudioSource source, AudioClip clip, float volumeScale)
+        internal void NotifyLocalWeaponBeam(WeaponBeamEvent beam)
         {
-            if (!network.IsConnected || WorldAudioSync.IsApplyingRemote || EnemySyncRegistry.IsReplayingAuthoritativeDamage || DamageRequestAuthority.IsCapturingNativeDamage || ItemSync.IsApplyingScenario || WorldObjectSync.IsApplyingRemote || WorldObjectSync.IsRunningNativeMutation) return;
+            SendLocalWeaponEffect(new WeaponEffectRecord { Kind = WeaponEffectKind.Beam, Beam = beam }, false);
+        }
+
+        internal void NotifyLocalWeaponExplosion(WeaponExplosionEvent explosion)
+        {
+            SendLocalWeaponEffect(new WeaponEffectRecord { Kind = WeaponEffectKind.Explosion, Explosion = explosion }, true);
+        }
+
+        private void SendLocalWeaponEffect(WeaponEffectRecord record, bool reliable)
+        {
+            if (!network.IsConnected || localPlayer == null || localPlayer.dead) return;
+            if (network.IsHost && network.Players.Count <= 1) return;
+            if (!localWeaponEffectRateLimiter.TryAccept(network.LocalPlayerId, Time.unscaledTime)) return;
+            try
+            {
+                if (network.IsHost)
+                {
+                    var relay = WeaponFireCodec.EncodeRelay(network.LocalPlayerId, record);
+                    if (reliable) network.BroadcastReliable(MessageType.WeaponFire, relay);
+                    else network.BroadcastUnreliable(MessageType.WeaponFire, relay);
+                }
+                else
+                {
+                    var payload = record.Kind == WeaponEffectKind.Beam ? WeaponFireCodec.EncodeBeam(record.Beam) : WeaponFireCodec.EncodeExplosion(record.Explosion);
+                    if (reliable) network.SendToHost(MessageType.WeaponFire, payload);
+                    else network.SendUnreliableToHost(MessageType.WeaponFire, payload);
+                }
+            }
+            catch (ArgumentException) { }
+        }
+
+        internal void NotifyLocalWorldAudio(AudioSource source, AudioClip clip, float volumeScale, bool oneShot = false)
+        {
+            RecordReplayAudio(source, clip, volumeScale, int.MaxValue, oneShot);
+            if (!network.IsConnected || network.IsHost && network.Players.Count <= 1 || WorldAudioSync.IsApplyingRemote || ClientsReplayThisSound) return;
+            if (source != null && source.GetComponent<Voice.VoiceAudioMarker>() != null) return;
+            RelayWorldAudio(source, clip, volumeScale, Time.frameCount);
+        }
+        // Each machine runs this native code itself; relaying its sound would double it.
+        internal bool ClientsReplayThisSound => EnemySyncRegistry.IsReplayingAuthoritativeDamage || DamageRequestAuthority.IsCapturingNativeDamage ||
+            ItemSync.IsApplyingScenario || WorldObjectSync.IsApplyingRemote || WorldObjectSync.IsRunningNativeMutation;
+        internal bool RecordsReplaySounds => replayWriter != null && !replayActive;
+        internal void PublishSpawnedSound(AudioSource source, int frame, bool relay)
+        {
+            RecordReplayAudio(source, source.clip, 1f, frame);
+            if (relay && network.IsHost && network.Players.Count > 1) RelayWorldAudio(source, source.clip, 1f, frame);
+        }
+        private void RelayWorldAudio(AudioSource source, AudioClip clip, float volumeScale, int frame)
+        {
             byte[] payload;
-            if (!worldAudioSync.ShouldSendLocal(source, clip, volumeScale, out payload, network.LocalPlayerId)) return;
+            if (!worldAudioSync.ShouldSendLocal(source, clip, volumeScale, out payload, network.LocalPlayerId, frame)) return;
             if (network.IsHost) network.BroadcastUnreliable(MessageType.WorldAudio, payload);
             else network.SendUnreliableToHost(MessageType.WorldAudio, payload);
         }
@@ -2627,8 +2342,10 @@ namespace ULTRAKILL.Bloodlink.Core
         public void NotifyLocalPlayerAnimation(PlayerAnimationAction action, float speed)
         {
             if (!network.IsConnected || localPlayer == null || localPlayer.dead) return;
+            RecordReplayAnimation(network.LocalPlayerId, new PlayerAnimationEvent { Action=action, Speed=speed });
+            if (network.IsHost && network.Players.Count <= 1) return;
             var payload = PlayerAnimationCodec.Encode(action, speed);
-            var reliable = PlayerAnimationCodec.RequiresReliableDelivery(action) || (FriendlyFireEnabled && action == PlayerAnimationAction.Punch);
+            var reliable = PlayerAnimationCodec.RequiresReliableDelivery(action) || (action == PlayerAnimationAction.Punch);
             if (network.IsHost)
             {
                 if (action == PlayerAnimationAction.Punch)
@@ -2647,186 +2364,24 @@ namespace ULTRAKILL.Bloodlink.Core
 
         public void NotifyLocalParry(NewMovement movement)
         {
-            if (movement != null && movement == localPlayer)
+            // A guest's parry resolved on this machine is announced by the guest.
+            if (movement != null && movement == localPlayer && !RemoteStrike.Active)
                 NotifyLocalPlayerAnimation(PlayerAnimationAction.Parry, 1f);
         }
 
-        public void NotifyLocalCoinSpawn(Coin coin)
+        internal GameObject CreateRemoteProjectile(uint owner, PlayerProjectileState state)
         {
-            if (!network.IsConnected || coin == null || coin.sourceWeapon == null || localPlayer == null || localPlayer.dead) return;
-            var gun = FindObjectOfType<GunControl>();
-            if (gun == null || coin.sourceWeapon != gun.currentWeapon || coin.rb == null) return;
-            var launch = new CoinProjectileEvent
-            {
-                WeaponVariation = network.CurrentWeaponVariation,
-                Position = coin.transform.position,
-                Rotation = coin.transform.rotation,
-                Velocity = coin.rb.velocity,
-                Gravity = coin.rb.GetGravityDirection() * Physics.gravity.magnitude,
-                AngularVelocity = coin.rb.angularVelocity
-            };
-            var payload = CoinProjectileCodec.EncodeLaunchRequest(launch);
-            if (network.IsHost)
-                network.BroadcastReliable(MessageType.CoinProjectile,
-                    CoinProjectileCodec.EncodeRelay(network.LocalPlayerId, launch));
-            else
-                network.SendToHost(MessageType.CoinProjectile, payload);
+            return remoteViews.TryGetValue(owner, out var visual) && visual != null ? visual.CreateProjectile(state) : null;
         }
-
-        public void NotifyLocalNailSpawn(Nail nail)
+        internal bool TryGetRemoteMuzzle(uint owner, out Vector3 muzzle)
         {
-            if (!network.IsConnected || nail == null || nail.sourceWeapon == null || localPlayer == null || localPlayer.dead || nail.rb == null) return;
-            var gun = FindObjectOfType<GunControl>();
-            if (gun == null || nail.sourceWeapon != gun.currentWeapon || gun.currentSlotIndex != 3) return;
-            if (nail.rb.velocity.sqrMagnitude < 1f || nail.rb.velocity.sqrMagnitude > 500f * 500f) return;
-            var visualKind = (byte)(nail.chainsaw ? 3 : nail.sawblade ? 2 : nail.heated ? 1 : 0);
-            var launch = new NailProjectileEvent
-            {
-                WeaponVariation = network.CurrentWeaponVariation,
-                VisualKind = visualKind,
-                Position = nail.transform.position,
-                Rotation = nail.transform.rotation,
-                Velocity = nail.rb.velocity,
-                Gravity = nail.rb.useGravity ? Physics.gravity : Vector3.zero,
-                AngularVelocity = nail.rb.angularVelocity
-            };
-            var payload = NailProjectileCodec.EncodeLaunchRequest(launch);
-            if (network.IsHost)
-                network.BroadcastUnreliable(MessageType.NailProjectile,
-                    NailProjectileCodec.EncodeRelay(network.LocalPlayerId, launch));
-            else
-                network.SendUnreliableToHost(MessageType.NailProjectile, payload);
+            muzzle = Vector3.zero;
+            return remoteViews.TryGetValue(owner, out var visual) && visual != null && visual.TryGetMuzzle(out muzzle);
         }
-
-        public void NotifyLocalRocketSpawn(Grenade rocket)
+        internal void PlayRemoteSpray(uint owner, SprayProjectile launch, Vector3 gravity)
         {
-            if (!network.IsConnected || rocket == null || !rocket.rocket || rocket.sourceWeapon == null ||
-                localPlayer == null || localPlayer.dead || rocket.rb == null) return;
-            var gun = FindObjectOfType<GunControl>();
-            if (gun == null || rocket.sourceWeapon != gun.currentWeapon || gun.currentSlotIndex != 5) return;
-            var velocity = rocket.rb.velocity;
-            if (velocity.sqrMagnitude < 1f && rocket.rocketSpeed > 1f) velocity = rocket.transform.forward * rocket.rocketSpeed;
-            if (velocity.sqrMagnitude < 1f || velocity.sqrMagnitude > 600f * 600f) return;
-            var launch = new RocketProjectileEvent
-            {
-                WeaponVariation = network.CurrentWeaponVariation,
-                VisualKind = 0,
-                Position = rocket.transform.position,
-                Rotation = rocket.transform.rotation,
-                Velocity = velocity,
-                Gravity = rocket.rb.useGravity ? Physics.gravity : Vector3.zero,
-                AngularVelocity = rocket.rb.angularVelocity
-            };
-            SendRocketProjectile(launch);
-        }
-
-        public void NotifyLocalCannonballSpawn(Cannonball cannonball)
-        {
-            if (!network.IsConnected || cannonball == null || cannonball.sourceWeapon == null ||
-                localPlayer == null || localPlayer.dead) return;
-            var gun = FindObjectOfType<GunControl>();
-            var body = cannonball.GetComponent<Rigidbody>();
-            if (gun == null || body == null || cannonball.sourceWeapon != gun.currentWeapon || gun.currentSlotIndex != 5) return;
-            if (body.velocity.sqrMagnitude < 1f || body.velocity.sqrMagnitude > 600f * 600f) return;
-            var launch = new RocketProjectileEvent
-            {
-                WeaponVariation = network.CurrentWeaponVariation,
-                VisualKind = 1,
-                Position = cannonball.transform.position,
-                Rotation = cannonball.transform.rotation,
-                Velocity = body.velocity,
-                Gravity = body.useGravity ? Physics.gravity : Vector3.zero,
-                AngularVelocity = body.angularVelocity
-            };
-            SendRocketProjectile(launch);
-        }
-
-        public void NotifyLocalNapalmSpawn(GasolineProjectile napalm)
-        {
-            if (!network.IsConnected || napalm == null || localPlayer == null || localPlayer.dead) return;
-            var gun = FindObjectOfType<GunControl>();
-            var body = napalm.GetComponent<Rigidbody>();
-            if (gun == null || body == null || gun.currentSlotIndex != 5 ||
-                !DamageRequestPolicy.IsSelectedWeapon("RocketLauncher", gun.currentWeapon != null ? gun.currentWeapon.name : string.Empty)) return;
-            if (body.velocity.sqrMagnitude < 1f || body.velocity.sqrMagnitude > 600f * 600f) return;
-            var launch = new RocketProjectileEvent
-            {
-                WeaponVariation = network.CurrentWeaponVariation,
-                VisualKind = 2,
-                Position = napalm.transform.position,
-                Rotation = napalm.transform.rotation,
-                Velocity = body.velocity,
-                Gravity = body.useGravity ? Physics.gravity : Vector3.zero,
-                AngularVelocity = body.angularVelocity
-            };
-            SendRocketProjectile(launch);
-        }
-
-        private void SendRocketProjectile(RocketProjectileEvent launch)
-        {
-            var payload = RocketProjectileCodec.EncodeLaunchRequest(launch);
-            if (network.IsHost)
-                network.BroadcastUnreliable(MessageType.RocketProjectile,
-                    RocketProjectileCodec.EncodeRelay(network.LocalPlayerId, launch));
-            else
-                network.SendUnreliableToHost(MessageType.RocketProjectile, payload);
-        }
-
-        private void HandleCoinProjectile(uint senderId, byte[] payload)
-        {
-            if (senderId == 0 || !network.HasFreshPlayerSnapshot(senderId, 0.5f)) return;
-            PlayerSnapshot player;
-            if (!network.Players.TryGetValue(senderId, out player)) return;
-            var launch = CoinProjectileCodec.DecodeLaunchRequest(payload);
-            if (!CoinProjectilePolicy.IsAuthorizedLaunch(player, launch) ||
-                !coinProjectileRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
-            network.BroadcastReliable(MessageType.CoinProjectile,
-                CoinProjectileCodec.EncodeRelay(senderId, launch));
-        }
-
-        private void HandleNailProjectile(uint senderId, byte[] payload)
-        {
-            if (senderId == 0 || !network.HasFreshPlayerSnapshot(senderId, 0.5f)) return;
-            PlayerSnapshot player;
-            if (!network.Players.TryGetValue(senderId, out player)) return;
-            var launch = NailProjectileCodec.DecodeLaunchRequest(payload);
-            if (!NailProjectilePolicy.IsAuthorizedLaunch(player, launch) ||
-                !nailProjectileRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
-            network.BroadcastUnreliable(MessageType.NailProjectile,
-                NailProjectileCodec.EncodeRelay(senderId, launch));
-        }
-
-        private void HandleRocketProjectile(uint senderId, byte[] payload)
-        {
-            if (senderId == 0 || !network.HasFreshPlayerSnapshot(senderId, 0.5f)) return;
-            PlayerSnapshot player;
-            if (!network.Players.TryGetValue(senderId, out player)) return;
-            var launch = RocketProjectileCodec.DecodeLaunchRequest(payload);
-            if (!RocketProjectilePolicy.IsAuthorizedLaunch(player, launch) ||
-                !rocketProjectileRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
-            network.BroadcastUnreliable(MessageType.RocketProjectile,
-                RocketProjectileCodec.EncodeRelay(senderId, launch));
-        }
-
-        private void PlayRemoteCoinProjectile(CoinProjectileEvent coin)
-        {
-            RemotePlayerVisual visual;
-            if (coin != null && remoteViews.TryGetValue(coin.OwnerPlayerId, out visual) && visual != null)
-                visual.PlayCoinProjectile(coin);
-        }
-
-        private void PlayRemoteNailProjectile(NailProjectileEvent projectile)
-        {
-            RemotePlayerVisual visual;
-            if (projectile != null && remoteViews.TryGetValue(projectile.OwnerPlayerId, out visual) && visual != null)
-                visual.PlayNailProjectile(projectile);
-        }
-
-        private void PlayRemoteRocketProjectile(RocketProjectileEvent projectile)
-        {
-            RemotePlayerVisual visual;
-            if (projectile != null && remoteViews.TryGetValue(projectile.OwnerPlayerId, out visual) && visual != null)
-                visual.PlayRocketProjectile(projectile);
+            if (launch.Kind == SprayProjectileKind.EnemyNail) RemotePlayerVisual.PlayEnemyNail(EnemyNailSync.Prefab(launch.Variation == 1), launch, gravity);
+            else if (remoteViews.TryGetValue(owner, out var visual) && visual != null) visual.PlaySpray(launch, gravity);
         }
 
         internal DoorStateSync DoorStateSync { get { return doorStateSync; } }
@@ -2855,6 +2410,9 @@ namespace ULTRAKILL.Bloodlink.Core
         {
             return sceneObjectStateSync.CaptureComponent(target, delay);
         }
+
+        internal bool RoutePropForce(Rigidbody body, Vector3 value, Vector3 point, ForceMode mode, PropForceAction action)
+        { return sceneObjectStateSync.RouteForce(body, value, point, mode, action, network); }
 
         internal void CommitSceneObjectState(SceneObjectState state)
         {
@@ -2887,14 +2445,11 @@ namespace ULTRAKILL.Bloodlink.Core
             bool enemy;
             bool skull;
             if (doorStateSync.TryGetOpenRequest(senderId, payload, network, out door, out enemy, out skull))
-                door.Open(enemy, skull);
+                RoomStreaming.OpenForPlayer(door, senderId, enemy, skull);
         }
 
-        public void RequestEnemyProjectileParry(Projectile projectile)
-        {
-            if (!network.IsConnected || network.IsHost) return;
-            enemyProjectileSync.RequestParry(projectile, network);
-        }
+        public bool RequestEnemyProjectileParry(Projectile projectile) =>
+            network.IsConnected && !network.IsHost && enemyProjectileSync.RequestParry(projectile, network);
 
         public void NotifyEnemyExplosion(Explosion explosion)
         {
@@ -2910,77 +2465,47 @@ namespace ULTRAKILL.Bloodlink.Core
             multiplier /= enemyDurability;
         }
 
-        public bool InterceptLocalPlayerDamage(NewMovement movement, int damage, bool invincible, bool ignoreInvincibility)
+        private void HandleTraversalClaim(uint senderId, byte[] payload)
         {
-            if (movement != localPlayer || !network.IsConnected || network.IsHost || applyingAuthoritativeVitals) return false;
-            if (movement.dead || damage <= 0 || (invincible && movement.gameObject.layer == 15 && !ignoreInvincibility)) return false;
-            return SendLocalVitalsRequest(PlayerVitalsAction.Damage, Math.Min(200, damage));
+            if (senderId == 0 || !network.Players.TryGetValue(senderId, out var player) || player == null ||
+                player.Health == 0 || (player.MovementFlags & 4) != 0 || !network.HasFreshPlayerSnapshot(senderId, 1.5f)) return;
+            TraversalClaim claim;
+            try { claim = TraversalClaimCodec.Decode(payload); }
+            catch (System.IO.InvalidDataException) { return; }
+            if (!traversalClaimRateLimiter.TryAccept(senderId, Time.unscaledTime) ||
+                !traversalClaimSequences.TryAccept(senderId, claim.Sequence)) return;
+            var before = new Vector3(claim.BeforeX, claim.BeforeY, claim.BeforeZ);
+            var after = new Vector3(claim.AfterX, claim.AfterY, claim.AfterZ);
+            var near = (player.Position - before).sqrMagnitude <= 15f * 15f ||
+                       (player.Position - after).sqrMagnitude <= 15f * 15f;
+            if (!near || !NativeTraversalAuthority.ValidateTraversalClaim(claim, player)) return;
+            var rotation = new Quaternion(claim.AfterQx, claim.AfterQy, claim.AfterQz, claim.AfterQw);
+            network.ApplyAuthorizedTraversal(senderId, after, rotation, new Vector3(claim.VelocityX, claim.VelocityY, claim.VelocityZ));
         }
 
-        public bool InterceptLocalPlayerHeal(NewMovement movement, int health)
+        // Where this player really is and looks from, whichever body they play.
+        internal Vector3 LocalPosition => PlatformerSync.Active ? PlatformerSync.Position : localPlayer.transform.position;
+        internal Camera LocalView
         {
-            if (movement != localPlayer || !network.IsConnected || network.IsHost || applyingAuthoritativeVitals) return false;
-            if (movement.dead || health <= 0) return false;
-            return SendLocalVitalsRequest(PlayerVitalsAction.Heal, Math.Min(1000, health));
-        }
-
-        public bool InterceptLocalPlayerSuperCharge(NewMovement movement)
-        {
-            if (movement != localPlayer || !network.IsConnected || network.IsHost || applyingAuthoritativeVitals) return false;
-            if (movement.dead) return false;
-            return SendLocalVitalsRequest(PlayerVitalsAction.Heal, 200);
-        }
-
-        private bool SendLocalVitalsRequest(PlayerVitalsAction action, int amount)
-        {
-            unchecked { nextPlayerVitalsRequestSequence++; }
-            if (nextPlayerVitalsRequestSequence == 0) nextPlayerVitalsRequestSequence = 1;
-            byte[] payload;
-            try { payload = PlayerVitalsRequestCodec.Encode(nextPlayerVitalsRequestSequence, network.LocalSnapshotTick, action, amount); }
-            catch (ArgumentOutOfRangeException) { return false; }
-            return network.SendToHost(MessageType.PlayerVitalsRequest, payload);
-        }
-
-        private void HandlePlayerVitalsRequest(uint senderId, byte[] payload)
-        {
-            if (senderId == 0 || !network.HasFreshPlayerSnapshot(senderId, 0.5f)) return;
-            PlayerSnapshot player;
-            if (!network.Players.TryGetValue(senderId, out player) || player == null) return;
-            var request = PlayerVitalsRequestCodec.Decode(payload);
-            PlayerSnapshot requestSnapshot;
-            if (!network.TryGetPlayerSnapshotAtTick(senderId, request.SnapshotTick, 15, out requestSnapshot) || requestSnapshot == null) return;
-            var playerIsDead = (player.MovementFlags & 4) != 0;
-            var snapshotIsDead = (requestSnapshot.MovementFlags & 4) != 0;
-            if (request.Action == PlayerVitalsAction.Respawn)
+            get
             {
-                if (!playerIsDead || !snapshotIsDead ||
-                    !playerVitalsRateLimiter.TryAccept(senderId, Time.unscaledTime) ||
-                    !playerVitalsRequestSequences.TryAccept(senderId, request.Sequence)) return;
-                network.SetAuthoritativePlayerVitals(senderId, network.MaximumPlayerHealth, false);
-                Logger.LogInfo("Authorized spectator respawn for player " + senderId + ".");
-                return;
+                var outside = PlatformerSync.View;
+                return outside != null ? outside : localPlayer != null && localPlayer.cc != null ? localPlayer.cc.cam : Camera.main;
             }
-            if (playerIsDead || snapshotIsDead ||
-                (request.Action == PlayerVitalsAction.Heal && requestSnapshot.Health >= network.MaximumPlayerHealth)) return;
-            if (!playerVitalsRateLimiter.TryAccept(senderId, Time.unscaledTime) ||
-                !playerVitalsRequestSequences.TryAccept(senderId, request.Sequence)) return;
-            var authorizedAmount = PlayerVitalsRequestAuthority.GetAuthorizedAmount(network, requestSnapshot, request);
-            if (authorizedAmount <= 0) return;
-            if (request.Action == PlayerVitalsAction.Heal)
-                PlayerVitalsRequestAuthority.RecordAcceptedHeal(senderId, requestSnapshot.Position);
-
-            var updatedHealth = request.Action == PlayerVitalsAction.Damage
-                ? Math.Max(0, player.Health - authorizedAmount)
-                : Math.Min(network.MaximumPlayerHealth, player.Health + authorizedAmount);
-            network.SetAuthoritativePlayerVitals(senderId, (ushort)updatedHealth, updatedHealth == 0);
+        }
+        internal bool RespawnPlatformer()
+        {
+            if (!PlatformerSync.Respawn()) return false;
+            if (!network.IsHost && localPlayer != null) SendLocalVitalsRequest(PlayerVitalsAction.Heal, FullHealRequest, false);
+            return true;
         }
 
         private void RequestSpectatorRespawn()
         {
-            if (localPlayer == null || !localPlayer.dead || !network.IsConnected) return;
+            if (localPlayer == null || !localPlayer.dead || !network.IsConnected || !CoopDeathPolicy.AllowsManualRespawn(SelectedGameMode) || partyRestartInProgress || partyReloadFromStart) return;
             if (!network.IsHost)
             {
-                if (SendLocalVitalsRequest(PlayerVitalsAction.Respawn, 1))
+                if (SendLocalVitalsRequest(PlayerVitalsAction.Respawn, 1, false))
                     status = "Respawn requested from host.";
                 return;
             }
@@ -2994,13 +2519,28 @@ namespace ULTRAKILL.Bloodlink.Core
 
         internal bool InterceptNativeCheckpointRespawn()
         {
-            if (!network.IsConnected || localPlayer == null) return false;
-            RequestSpectatorRespawn();
+            if (!network.IsConnected || localPlayer == null || partyNativeReset) return false;
+            if (IsNormalCoop || partyRestartInProgress) return true;
+            if (localPlayer.dead) RequestSpectatorRespawn();
+            else if (!LevelExitCoordinator.IsExiting && !SceneLoadPatch.IsTransitionInProgress)
+            {
+                if (!network.IsHost) { EncounterRecovery.RequestManual(this); return true; }
+                if (EncounterRecovery.TryGetSpawn(this, out var encounter)) RecoverToEncounterPosition(encounter);
+                else
+                {
+                    var checkpoint = CheckpointCoordinator.GetCurrentCheckpoint(SceneHelper.CurrentScene);
+                    if (checkpoint != null) RecoverLocalPlayer(checkpoint.transform.position + Vector3.up * 1.25f,
+                        checkpoint.transform.rotation, "checkpoint recovery");
+                    else if (hasLastSafePlayerPosition) RecoverLocalPlayer(lastSafePlayerPosition, lastSafePlayerRotation, "manual recovery");
+                }
+            }
             return true;
         }
 
         internal bool InterceptDeathRestart()
         {
+            if (partyNativeReset) return false;
+            if (network.IsConnected && (IsNormalCoop || partyRestartInProgress)) return true;
             if (!network.IsConnected || localPlayer == null || !localPlayer.dead) return false;
             RequestSpectatorRespawn();
             return true;
@@ -3009,9 +2549,11 @@ namespace ULTRAKILL.Bloodlink.Core
         internal bool PrepareCoopRespawn(NewMovement movement)
         {
             if (!network.IsConnected || movement != localPlayer) return true;
+            if (partyNativeReset) { spectator.PrepareForRespawn(); return true; }
+            if (IsNormalCoop && movement.dead && !applyingAuthoritativeVitals && !checkpointReviveAuthorized && !pendingSceneVitalsReset) return false;
             if (!network.IsHost && !applyingAuthoritativeVitals && movement.dead)
             {
-                SendLocalVitalsRequest(PlayerVitalsAction.Respawn, 1);
+                SendLocalVitalsRequest(PlayerVitalsAction.Respawn, 1, false);
                 return false;
             }
             spectator.PrepareForRespawn();
@@ -3020,7 +2562,7 @@ namespace ULTRAKILL.Bloodlink.Core
 
         internal void FinishCoopRespawn(NewMovement movement)
         {
-            if (!network.IsConnected || movement != localPlayer || movement.dead) return;
+            if (!network.IsConnected || movement != localPlayer || movement.dead || partyNativeReset) return;
             var checkpoint = CheckpointCoordinator.GetCurrentCheckpoint(SceneHelper.CurrentScene);
             var destination = hasLastSafePlayerPosition ? lastSafePlayerPosition : movement.transform.position;
             var yaw = hasLastSafePlayerPosition ? lastSafePlayerRotation.eulerAngles.y : movement.transform.eulerAngles.y;
@@ -3031,7 +2573,7 @@ namespace ULTRAKILL.Bloodlink.Core
                 if (checkpoint.toActivate != null) checkpoint.toActivate.SetActive(true);
             }
             Vector3 encounterSpawn;
-            if (EncounterRecovery.TryGetSpawn(this, out encounterSpawn)) destination = encounterSpawn;
+            if (!IsNormalCoop && EncounterRecovery.TryGetSpawn(this, out encounterSpawn)) destination = encounterSpawn;
             movement.enabled = true;
             movement.activated = true;
             if (movement.transform.parent != null && movement.GetComponentInParent<GoreZone>() != null)
@@ -3060,66 +2602,13 @@ namespace ULTRAKILL.Bloodlink.Core
             movement.cc.StopShake();
             movement.cc.ResetToDefaultPos();
             if (movement.cc.cam != null) movement.cc.cam.useOcclusionCulling = true;
+            lastLocalRespawnAt = Time.unscaledTime;
+            if (!network.IsHost) ScheduleCheckpointWorldResyncAfterRespawn();
             RecoverLocalPlayer(destination, movement.cc.gravityRotation * Quaternion.Euler(0f, yaw, 0f), "co-op respawn");
             teamWipeTimer = 0f;
             restartRequested = false;
             if (network.IsHost) OnLocalPlayerVitalsChanged(movement);
-        }
-
-        private ushort GetLocalPlayerHealthCap()
-        {
-            if (localPlayer == null) return 100;
-            var difficultyField = HarmonyLib.AccessTools.Field(typeof(NewMovement), "difficulty");
-            var restartField = HarmonyLib.AccessTools.Field(typeof(NewMovement), "sameCheckpointRestarts");
-            if (difficultyField == null) return (ushort)(localPlayer.hp > 100 ? 200 : 100);
-            var difficulty = (int)difficultyField.GetValue(localPlayer);
-            var restarts = restartField != null ? (int)restartField.GetValue(localPlayer) : 0;
-            return (ushort)(difficulty == 0 || (difficulty == 1 && restarts > 2) ? 200 : 100);
-        }
-
-        public void OnLocalPlayerVitalsChanged(NewMovement movement)
-        {
-            if (movement != localPlayer || !network.IsHost || applyingAuthoritativeVitals) return;
-            var health = (ushort)Mathf.Clamp(movement.hp, 0, 200);
-            network.SetAuthoritativePlayerVitals(network.LocalPlayerId, health, movement.dead || health == 0);
-        }
-
-        private void OnPlayerLifecycleChanged(PlayerLifecycleUpdate update)
-        {
-            if (network.IsHost || update == null || update.PlayerId != network.LocalPlayerId) return;
-            if (localPlayer == null)
-            {
-                pendingLocalVitals = update;
-                return;
-            }
-            ApplyAuthoritativePlayerVitals(update);
-        }
-
-        private void ApplyAuthoritativePlayerVitals(PlayerLifecycleUpdate update)
-        {
-            if (update == null || localPlayer == null) return;
-            if (localPlayer.hp == update.Health && localPlayer.dead == update.IsDead) return;
-            applyingAuthoritativeVitals = true;
-            try
-            {
-                var currentHealth = Mathf.Clamp(localPlayer.hp, 0, 200);
-                if (update.IsDead && !localPlayer.dead)
-                    localPlayer.GetHurt(Math.Max(1, currentHealth), false, 0f, false, true, 0f, true);
-                else if (!update.IsDead && localPlayer.dead)
-                {
-                    localPlayer.Respawn();
-                    if (localPlayer.rb != null) localPlayer.rb.velocity = Vector3.zero;
-                }
-                else if (update.Health < currentHealth)
-                    localPlayer.GetHurt(currentHealth - update.Health, true, 0f, false, false, 0f, true);
-                else if (update.Health > currentHealth)
-                    localPlayer.GetHealth(update.Health - currentHealth, true, false, false);
-                localPlayer.hp = update.Health;
-            }
-            finally
-            {
-                applyingAuthoritativeVitals = false;
-            }
+            RestoreCoopGameplayCursor();
         }
 
         private void HandlePlayerAnimation(uint senderId, byte[] payload)
@@ -3129,6 +2618,7 @@ namespace ULTRAKILL.Bloodlink.Core
             if (!network.Players.TryGetValue(senderId, out player) || (player.MovementFlags & 4) != 0) return;
             if (!animationRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
             var animation = PlayerAnimationCodec.Decode(payload);
+            if (animation.Action == PlayerAnimationAction.Punch) RemoteSpearLatch.NotePunch(senderId);
             if (animation.Action == PlayerAnimationAction.Punch)
                 ApplyFriendlyFire(senderId, new WeaponFireEvent { WeaponSlot = 0, AimRotation = player.ViewRotation });
             PlayRemotePlayerAnimation(senderId, animation);
@@ -3144,6 +2634,7 @@ namespace ULTRAKILL.Bloodlink.Core
             RemotePlayerVisual visual;
             if (remoteViews.TryGetValue(playerId, out visual) && visual != null)
             {
+                RecordReplayAnimation(playerId, animation);
                 visual.PlayPlayerAnimation(animation);
                 return;
             }
@@ -3162,28 +2653,61 @@ namespace ULTRAKILL.Bloodlink.Core
             if (!network.HasFreshPlayerSnapshot(senderId, 0.5f)) return;
             PlayerSnapshot player;
             if (!network.Players.TryGetValue(senderId, out player) || (player.MovementFlags & 4) != 0) return;
-            var fire = WeaponFireCodec.Decode(payload);
-            if (!WeaponInventoryPolicy.IsUnlocked(player.WeaponInventoryMask, fire.WeaponSlot, fire.WeaponVariation)) return;
-            if (!WeaponFireCodec.IsPlausibleAimRotation(fire.AimRotation, player.ViewRotation)) return;
+            var record = WeaponFireCodec.DecodeRecord(payload);
+            record.OwnerPlayerId = senderId;
+            if (record.Kind == WeaponEffectKind.Fire)
+            {
+                var fire = record.Fire;
+                fire.OwnerPlayerId = senderId;
+                if (!WeaponInventoryPolicy.IsUnlocked(player.WeaponInventoryMask, fire.WeaponSlot, fire.WeaponVariation)) return;
+                if (!WeaponFireCodec.IsPlausibleAimRotation(fire.AimRotation, player.ViewRotation)) return;
+                if (!WeaponFireCodec.IsFirePointNearShooter(fire, player.Position)) return;
+                if (!fireRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
+                PlayRemoteWeaponFire(senderId, fire);
+                ApplyFriendlyFire(senderId, fire);
+                network.BroadcastUnreliable(MessageType.WeaponFire, WeaponFireCodec.EncodeRelay(senderId, fire));
+                return;
+            }
+            if (record.Kind == WeaponEffectKind.Beam)
+            {
+                record.Beam.OwnerPlayerId = senderId;
+                if (!WeaponInventoryPolicy.IsUnlocked(player.WeaponInventoryMask, record.Beam.WeaponSlot, record.Beam.WeaponVariation) ||
+                    !WeaponFireCodec.IsBeamNearShooter(record.Beam, player.Position)) return;
+            }
+            else
+            {
+                record.Explosion.OwnerPlayerId = senderId;
+                if (!WeaponFireCodec.IsExplosionNearShooter(record.Explosion, player.Position)) return;
+            }
+            if (!weaponEffectRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
+            PlayRemoteWeaponEffect(record);
+            var relay = WeaponFireCodec.EncodeRelay(senderId, record);
+            if (record.Kind == WeaponEffectKind.Explosion) network.BroadcastReliable(MessageType.WeaponFire, relay);
+            else network.BroadcastUnreliable(MessageType.WeaponFire, relay);
+        }
 
-            if (!fireRateLimiter.TryAccept(senderId, Time.unscaledTime)) return;
-
-            PlayRemoteWeaponFire(senderId, fire);
-            ApplyFriendlyFire(senderId, fire);
-            network.BroadcastUnreliable(MessageType.WeaponFire,
-                WeaponFireCodec.EncodeRelay(senderId, fire));
+        private void PlayRemoteWeaponEffect(WeaponEffectRecord record)
+        {
+            if (record == null) return;
+            if (record.Kind == WeaponEffectKind.Fire) { PlayRemoteWeaponFire(record.OwnerPlayerId, record.Fire); return; }
+            RemotePlayerVisual visual;
+            if (!remoteViews.TryGetValue(record.OwnerPlayerId, out visual) || visual == null) return;
+            if (record.Kind == WeaponEffectKind.Beam) visual.PlayWeaponBeam(record.Beam);
+            else if (record.Kind == WeaponEffectKind.Explosion) visual.PlayWeaponExplosion(record.Explosion);
         }
 
         private void PlayRemoteWeaponFire(uint playerId, WeaponFireEvent fire)
         {
             RemotePlayerVisual visual;
+            RecordReplayFire(playerId, fire);
             if (remoteViews.TryGetValue(playerId, out visual) && visual != null)
-                visual.PlayWeaponFire(fire.WeaponSlot, fire.WeaponVariation, fire.FireKind, fire.AimRotation, fire.WeaponAlternate);
+                visual.PlayWeaponFire(fire.WeaponSlot, fire.WeaponVariation, fire.FireKind, fire.AimRotation, fire.WeaponAlternate,
+                    fire.Detail, fire.HasPoint, fire.Point);
         }
 
         private void ApplyFriendlyFire(uint shooterId, WeaponFireEvent fire)
         {
-            if (!network.IsHost || !FriendlyFireEnabled || !network.SceneSnapshotSyncReady) return;
+            if (!network.IsHost || !network.SceneSnapshotSyncReady) return;
             PlayerSnapshot shooter;
             if (!network.Players.TryGetValue(shooterId, out shooter) || (shooter.MovementFlags & 4) != 0) return;
             var origin = shooterId == network.LocalPlayerId && localPlayer != null && localPlayer.cc != null && localPlayer.cc.cam != null
@@ -3204,23 +2728,43 @@ namespace ULTRAKILL.Bloodlink.Core
                 if (obstacle.collider.GetComponentInParent<NewMovement>() != null || obstacle.collider.GetComponentInParent<RemotePlayerVisual>() != null) continue;
                 return;
             }
+            PublishPlayerBlood(victim.PlayerId, origin + direction * closest, direction);
+            if (!FriendlyFireEnabled) return;
             var damage = FriendlyFirePolicy.Damage(fire.WeaponSlot, fire.FireKind);
             if (victim.PlayerId == network.LocalPlayerId && localPlayer != null)
                 localPlayer.GetHurt(damage, false, 0f, false, false, 0f, true);
-            else
-            {
-                var health = (ushort)Mathf.Max(0, victim.Health - damage);
-                network.SetAuthoritativePlayerVitals(victim.PlayerId, health, health == 0);
-            }
+            else GuestCombat.Hurt(network, victim, damage, PlayerVitalsCause.Versus);
         }
 
         internal EnemyDamageCapture CaptureHostEnemyDamage(EnemyIdentifier enemy, GameObject target, Vector3 force, Vector3 hitPoint,
             float multiplier, bool explode, float critical, GameObject source, bool ignoreScale, bool fromExplosion)
         {
+            if (!network.IsConnected || !network.IsHost || network.Players.Count <= 1) return null;
             PlayerSnapshot shooter;
             network.Players.TryGetValue(network.LocalPlayerId, out shooter);
             try { return DamageRequestAuthority.Capture(enemy, enemySync, shooter, target, force, hitPoint, multiplier, explode, critical, source, ignoreScale, fromExplosion); }
             catch (Exception error) { Logger.LogWarning("Native host hit capture failed: " + error.Message); return null; }
+        }
+
+        internal void TrackEnemyProjectile(Projectile projectile, bool active)
+        {
+            if (network.IsConnected && network.IsHost) enemyProjectileSync.Track(projectile, active);
+        }
+
+        internal void NotifyHostEnemyDeath(EnemyIdentifier enemy)
+        {
+            if (!network.IsHost || !network.IsConnected || network.Players.Count <= 1 || enemy == null) return;
+            // DeliverDamage publishes its completed hit (including fatal gore).
+            // An earlier bare death would turn the replica into a corpse before
+            // that hit can reach its original limb.
+            if (DamageRequestAuthority.IsCapturingNativeDamage) return;
+            try
+            {
+                var id = enemySync.EnsureNetworkId(enemy);
+                enemySync.BroadcastNativeDamage(network, id, EnemyIdentityKey.For(enemy.transform), (int)enemy.enemyType,
+                    enemy.transform.position, enemy.transform.rotation, 0f, true, 0f, null);
+            }
+            catch (Exception error) { Logger.LogWarning("Enemy death replication will retry on the host scan: " + error.Message); }
         }
 
         internal void PublishHostEnemyDamage(EnemyDamageCapture capture)
@@ -3228,6 +2772,10 @@ namespace ULTRAKILL.Bloodlink.Core
             try { DamageRequestAuthority.Publish(capture, network, enemySync); }
             catch (Exception error) { Logger.LogWarning("Native hit replication failed: " + error.Message); }
         }
+
+        internal uint GetEnemyNetworkId(EnemyIdentifier enemy) => enemySync.EnsureNetworkId(enemy);
+        internal EnemyIdentifier FindNetworkEnemy(uint id) => enemySync.Find(id);
+        internal uint FindEnemyNetworkId(EnemyIdentifier enemy) => network.IsHost ? enemySync.EnsureNetworkId(enemy) : enemySync.TryGetNetworkId(enemy, out var id) ? id : 0;
 
         public bool TryRelayEnemyDamage(EnemyIdentifier enemy, GameObject target, Vector3 force, Vector3 hitPoint,
             float multiplier, bool tryForExplode, float critMultiplier, GameObject sourceWeapon,
@@ -3264,6 +2812,17 @@ namespace ULTRAKILL.Bloodlink.Core
 
         private void OnDestroy()
         {
+            Application.logMessageReceived -= ForwardUnityLog;
+            ClearNativeInfoHud(); DestroyOverlayHud();
+            EndCinemaCamera(); StopReplayRecording(); ReleaseReplayPlayback();
+            ResetSlashCheats();
+            ResetVoice();
+            microphoneMonitor.Dispose();
+            voiceCapture.Dispose(); voiceDecoded.Dispose();
+            NativeMechanisms.Reset();
+            if (showPanel) SetPanelVisible(false);
+            RestoreTerminalMovementRule();
+            DestroyNativeTerminal();
             var gameStateManager = GameStateManager.Instance;
             if (gameStateManager != null && gameStateManager.IsStateActive(MultiplayerPanelStateKey))
                 gameStateManager.PopState(MultiplayerPanelStateKey);
@@ -3281,18 +2840,20 @@ namespace ULTRAKILL.Bloodlink.Core
             network.PlayerJoined -= OnPlayerJoined;
             network.PlayerLeft -= OnPlayerLeft;
             network.PlayerLifecycleChanged -= OnPlayerLifecycleChanged;
-            network.MessageReceived -= OnNetworkMessage;
+            network.LocalPositionReconciled -= OnLocalPositionReconciled;
+            network.MessageReceived -= OnMeasuredNetworkMessage;
             SceneManager.sceneLoaded -= OnSceneLoaded;
             SceneManager.sceneUnloaded -= OnSceneUnloaded;
             network.Dispose();
+            RemoteStrike.Shutdown();
+            DisposeSteam();
             RestoreBackgroundExecution();
-            fireRateLimiter.Clear();
-            coinProjectileRateLimiter.Clear();
-            nailProjectileRateLimiter.Clear();
-            rocketProjectileRateLimiter.Clear();
+            fireRateLimiter.Clear(); weaponEffectRateLimiter.Clear(); localWeaponEffectRateLimiter.Clear();
             damageRequestSequences.Clear();
             playerVitalsRequestSequences.Clear();
-            PlayerVitalsRequestAuthority.Reset();
+            traversalClaimSequences.Clear();
+            traversalClaimRateLimiter.Clear();
+            ResetVitalsSession();
             damageRequestRateLimiter.Clear();
             resyncRequestRateLimiter.Clear();
             playerVitalsRateLimiter.Clear();
@@ -3301,66 +2862,53 @@ namespace ULTRAKILL.Bloodlink.Core
             if (panelTexture != null) Destroy(panelTexture);
             if (accentTexture != null) Destroy(accentTexture);
             if (accentHoverTexture != null) Destroy(accentHoverTexture);
-            if (fieldTexture != null) Destroy(fieldTexture);
             if (scrimTexture != null) Destroy(scrimTexture);
         }
 
-        [HarmonyLib.HarmonyPatch(typeof(OptionsManager), nameof(OptionsManager.Pause))]
-        private static class PauseMenuInputPatch
+        [HarmonyLib.HarmonyPatch(typeof(OptionsManager), "Update")]
+        private static class RouteBloodlinkPauseKeyPatch
         {
-            private static bool Prefix()
+            private static bool Prefix(OptionsManager __instance)
             {
-                var plugin = Instance;
-                return plugin == null || !plugin.IsMultiplayerPanelOpen;
+                var plugin=Instance;
+                return plugin==null||UI.NativePauseRoutingPolicy.AllowNativeUpdate(__instance.mainMenu,
+                    plugin.showPanel||plugin.loadingOverlayInputActive||plugin.chatTyping,
+                    plugin.bloodlinkEscapeConsumedFrame,Time.frameCount);
             }
         }
 
         [HarmonyLib.HarmonyPatch(typeof(OptionsManager), nameof(OptionsManager.UnPause))]
         private static class UnpauseMenuInputPatch
         {
-            private static bool Prefix()
+            private static void Postfix(OptionsManager __instance)
             {
-                var plugin = Instance;
-                return plugin == null || !plugin.IsMultiplayerPanelOpen;
+                var plugin=Instance;if(plugin==null||__instance.mainMenu||__instance.paused)return;
+                plugin.nativeResumeSource=__instance;plugin.nativeResumeRequested=true;plugin.RequestGameplayInputRestore();
             }
         }
 
-        [HarmonyLib.HarmonyPatch(typeof(GameStateManager), "EvaluateState")]
         private static class EnforceMultiplayerPanelInputStatePatch
         {
             private static bool playerActionsCaptured;
-            private static bool playerActionsWereEnabled;
-            private static readonly System.Reflection.MethodInfo SetPlayerInputLocked =
-                HarmonyLib.AccessTools.Property(typeof(GameStateManager), nameof(GameStateManager.PlayerInputLocked)).GetSetMethod(true);
-            private static readonly System.Reflection.MethodInfo SetCameraLocked =
-                HarmonyLib.AccessTools.Property(typeof(GameStateManager), nameof(GameStateManager.CameraLocked)).GetSetMethod(true);
-            private static readonly System.Reflection.MethodInfo SetCursorLocked =
-                HarmonyLib.AccessTools.Property(typeof(GameStateManager), nameof(GameStateManager.CursorLocked)).GetSetMethod(true);
-
-            private static void Postfix(GameStateManager __instance)
-            {
-                var plugin = Instance;
-                if (plugin == null || (!plugin.showPanel && !plugin.loadingOverlayInputActive) || __instance == null) return;
-                Apply(__instance);
-            }
+            private static bool savedUi, savedMovement, savedFist, savedWeapon, savedHud;
 
             internal static void Apply(GameStateManager manager)
             {
-                if (manager != null)
-                {
-                    SetPlayerInputLocked?.Invoke(manager, new object[] { true });
-                    SetCameraLocked?.Invoke(manager, new object[] { true });
-                    SetCursorLocked?.Invoke(manager, new object[] { false });
-                }
                 InputManager inputManager = null;
                 if (MonoSingleton<InputManager>.TryGetInstance(out inputManager) && inputManager.InputSource != null)
                 {
                     if (!playerActionsCaptured)
                     {
-                        playerActionsWereEnabled = ArePlayerActionsEnabled(inputManager.InputSource.Actions);
+                        var previous = inputManager.InputSource.Actions;
+                        savedUi = previous.UI.enabled; savedMovement = previous.Movement.enabled;
+                        savedFist = previous.Fist.enabled; savedWeapon = previous.Weapon.enabled; savedHud = previous.HUD.enabled;
                         playerActionsCaptured = true;
                     }
-                    if (ArePlayerActionsEnabled(inputManager.InputSource.Actions)) inputManager.InputSource.Disable();
+                    var actions = inputManager.InputSource.Actions;
+                    actions.Movement.Disable();actions.Fist.Disable();actions.Weapon.Disable();actions.HUD.Disable();
+                    // Escape is in the UI map. Keep it alive so native pause can
+                    // always resume after Bloodlink relinquishes the key.
+                    actions.UI.Enable();
                 }
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
@@ -3369,22 +2917,21 @@ namespace ULTRAKILL.Bloodlink.Core
             internal static void Restore(GameStateManager manager, bool playerLocked, bool cameraLocked, bool cursorLocked)
             {
                 var plugin = Instance;
-                if (plugin != null && (plugin.showPanel || plugin.loadingOverlayInputActive))
+                if (plugin != null && (plugin.showPanel || plugin.loadingOverlayInputActive || plugin.chatTyping))
                 {
                     Apply(manager);
                     return;
                 }
-                if (manager != null)
-                {
-                    SetPlayerInputLocked?.Invoke(manager, new object[] { playerLocked });
-                    SetCameraLocked?.Invoke(manager, new object[] { cameraLocked });
-                    SetCursorLocked?.Invoke(manager, new object[] { cursorLocked });
-                }
                 InputManager inputManager = null;
-                if (playerActionsCaptured && playerActionsWereEnabled &&
-                    MonoSingleton<InputManager>.TryGetInstance(out inputManager) && inputManager.InputSource != null &&
-                    !ArePlayerActionsEnabled(inputManager.InputSource.Actions))
-                    inputManager.InputSource.Enable();
+                if (playerActionsCaptured && MonoSingleton<InputManager>.TryGetInstance(out inputManager) && inputManager.InputSource != null)
+                {
+                    var actions = inputManager.InputSource.Actions;
+                    if (savedUi) actions.UI.Enable(); else actions.UI.Disable();
+                    if (savedMovement) actions.Movement.Enable(); else actions.Movement.Disable();
+                    if (savedFist) actions.Fist.Enable(); else actions.Fist.Disable();
+                    if (savedWeapon) actions.Weapon.Enable(); else actions.Weapon.Disable();
+                    if (savedHud) actions.HUD.Enable(); else actions.HUD.Disable();
+                }
                 playerActionsCaptured = false;
             }
 
@@ -3421,7 +2968,8 @@ namespace ULTRAKILL.Bloodlink.Core
             private static void Postfix(ref bool __result)
             {
                 var plugin = Instance;
-                if (plugin != null && plugin.IsUiInputLocked) __result = false;
+                if (plugin != null && plugin.replayActive) __result = !plugin.replayMouse;
+                else if (plugin != null && (plugin.IsUiInputLocked || (plugin.IsConnected && plugin.localPlayer != null && plugin.localPlayer.dead && plugin.spectator.ShowHud))) __result = false;
             }
         }
 
@@ -3462,7 +3010,13 @@ namespace ULTRAKILL.Bloodlink.Core
 
         public void LogMainMenuInjected()
         {
-            Logger.LogInfo("Multiplayer button attached to the main menu.");
+            Logger.LogInfo("Native BLOODLINK button installed in the MUSEUM row using the PLAY sprite and font.");
+        }
+
+        public void LogMainMenuButtonSearch(int loadedButtons, bool foundStart, bool foundMuseum, string menuName)
+        {
+            Logger.LogInfo("Main menu button search: menu='" + menuName + "', loaded UI buttons=" + loadedButtons +
+                ", START=" + foundStart + ", MUSEUM=" + foundMuseum + ".");
         }
 
         public void RequestCheckpoint(CheckPoint checkpoint)
@@ -3477,6 +3031,7 @@ namespace ULTRAKILL.Bloodlink.Core
             {
                 CheckpointCoordinator.RecordCommit(path, SceneHelper.CurrentScene);
                 network.BroadcastReliable(MessageType.CheckpointEvent, CheckpointEventCodec.Encode(CheckpointEventKind.Commit, path, checkpoint.transform.position));
+                ReviveNormalCheckpointParty();
             }
         }
 
@@ -3492,6 +3047,7 @@ namespace ULTRAKILL.Bloodlink.Core
             if (checkpoint == null || !checkpoint.gameObject.scene.isLoaded ||
                 checkpoint.gameObject.scene != SceneManager.GetActiveScene() ||
                 (player.Position - checkpoint.transform.position).sqrMagnitude > 225f) return;
+            if (CheckpointActivationPatch.MustStillRun(checkpoint)) CheckpointActivationPatch.Rearm(checkpoint);
             if (checkpoint.activated)
             {
                 network.SendToPlayer(senderId, MessageType.CheckpointEvent,
@@ -3502,3 +3058,13 @@ namespace ULTRAKILL.Bloodlink.Core
         }
     }
 }
+
+
+
+
+
+
+
+
+
+

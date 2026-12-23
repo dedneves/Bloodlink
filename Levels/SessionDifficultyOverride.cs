@@ -10,8 +10,8 @@ namespace ULTRAKILL.Bloodlink.Levels
         private static bool active;
         private static int difficulty;
         private static readonly Dictionary<NewMovement, int> previousDifficulties = new Dictionary<NewMovement, int>();
-        private static readonly System.Reflection.FieldInfo movementDifficultyField =
-            AccessTools.Field(typeof(NewMovement), "difficulty");
+
+        private static readonly List<NewMovement> destroyed = new List<NewMovement>();
 
         public static bool IsActive { get { return active; } }
         public static int Value { get { return active ? difficulty : 2; } }
@@ -26,23 +26,24 @@ namespace ULTRAKILL.Bloodlink.Levels
 
         public static void ApplyToLoadedPlayers()
         {
-            if (!active || movementDifficultyField == null) return;
+            if (!active) return;
+            destroyed.Clear();
+            foreach (var movement in previousDifficulties.Keys) if (movement == null) destroyed.Add(movement);
+            foreach (var movement in destroyed) previousDifficulties.Remove(movement);
+            destroyed.Clear();
             foreach (var movement in Object.FindObjectsOfType<NewMovement>())
             {
                 if (movement == null) continue;
                 if (!previousDifficulties.ContainsKey(movement))
-                    previousDifficulties.Add(movement, (int)movementDifficultyField.GetValue(movement));
-                movementDifficultyField.SetValue(movement, difficulty);
+                    previousDifficulties.Add(movement, movement.difficulty);
+                movement.difficulty = difficulty;
             }
         }
 
         public static void Clear()
         {
-            if (movementDifficultyField != null)
-            {
-                foreach (var entry in previousDifficulties)
-                    if (entry.Key != null) movementDifficultyField.SetValue(entry.Key, entry.Value);
-            }
+            foreach (var entry in previousDifficulties)
+                if (entry.Key != null) entry.Key.difficulty = entry.Value;
             previousDifficulties.Clear();
             active = false;
             difficulty = 2;

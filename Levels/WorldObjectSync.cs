@@ -14,6 +14,8 @@ namespace ULTRAKILL.Bloodlink.Levels
         private readonly RequestReceiptJournal receipts = new RequestReceiptJournal();
         private readonly Dictionary<string, uint> revisions = new Dictionary<string, uint>();
         private readonly HashSet<string> predictedDestructions = new HashSet<string>();
+        private readonly List<uint> requestKeysScratch = new List<uint>();
+        private readonly List<string> deferredKeysScratch = new List<string>();
         private uint nextRequest, nextRevision;
         private static int applyDepth;
         private static int nativeDepth;
@@ -156,22 +158,26 @@ namespace ULTRAKILL.Bloodlink.Levels
         {
             if (network == null || !network.IsConnected || network.IsHost) return;
             var now = Time.unscaledTime;
-            foreach (var id in new List<uint>(requests.Keys))
+            requestKeysScratch.Clear(); requestKeysScratch.AddRange(requests.Keys);
+            foreach (var id in requestKeysScratch)
             {
-                var pending = requests[id];
+                if (!requests.TryGetValue(id, out var pending)) continue;
                 if (now >= pending.ExpiresAt) { requests.Remove(id); continue; }
                 if (now < pending.RetryAt) continue;
                 pending.RetryAt = now + 1f;
                 network.SendToHost(MessageType.WorldMutationRequest, WorldMutationCodec.Encode(pending.Mutation));
             }
-            foreach (var key in new List<string>(deferred.Keys))
+            requestKeysScratch.Clear();
+            deferredKeysScratch.Clear(); deferredKeysScratch.AddRange(deferred.Keys);
+            foreach (var key in deferredKeysScratch)
             {
-                var pending = deferred[key];
+                if (!deferred.TryGetValue(key, out var pending)) continue;
                 if (now >= pending.ExpiresAt || !SceneObjectIdentity.IsCurrentScene(pending.Mutation.Scene)) { deferred.Remove(key); continue; }
                 if (now < pending.RetryAt) continue;
                 pending.RetryAt = now + 0.2f;
                 if (ApplyOutcome(pending.Mutation)) { revisions[key] = pending.Mutation.Revision; deferred.Remove(key); }
             }
+            deferredKeysScratch.Clear();
         }
         private static string Key(WorldMutation mutation) => mutation.Scene + "|" + (byte)mutation.Kind + "|" + mutation.Path + "|" + mutation.ComponentIndex;
     }

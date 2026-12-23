@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using ULTRAKILL.Bloodlink.Networking;
 using UnityEngine;
 
@@ -15,6 +15,7 @@ namespace ULTRAKILL.Bloodlink.Players
         private float yaw;
         private float distance = 4.1f;
         private uint tick;
+        private float lastRender = -1f;
         public bool AutoRotate = true;
         public void Rotate(float amount) { yaw = Mathf.Repeat(yaw + amount, 360f); AutoRotate = false; }
         public void Zoom(float amount) { distance = Mathf.Clamp(distance + amount, 2.5f, 6f); }
@@ -38,7 +39,9 @@ namespace ULTRAKILL.Bloodlink.Players
             if (template == null) return null;
             var visual = RemotePlayerVisual.Create(template, uint.MaxValue, "APPEARANCE PREVIEW");
             visual.name = "Bloodlink V1 Appearance Preview";
-            visual.transform.position = new Vector3(50000f, 50000f, 50000f);
+            // Far enough to stay out of every level, near enough that skinned vertices
+            // keep sub-millimetre float precision (at 50 000 units they shimmered).
+            visual.transform.position = new Vector3(5000f, 5000f, 5000f);
             var model = visual.transform.Find("Remote V1 Runtime Model");
             if (model == null)
             {
@@ -46,7 +49,6 @@ namespace ULTRAKILL.Bloodlink.Players
                 return null;
             }
 
-            foreach (var text in visual.GetComponentsInChildren<TextMesh>(true)) text.gameObject.SetActive(false);
             SetLayerRecursively(visual.transform, PreviewLayer);
             var cameraObject = new GameObject("Bloodlink Appearance Preview Camera");
             cameraObject.hideFlags = HideFlags.HideAndDontSave;
@@ -54,14 +56,14 @@ namespace ULTRAKILL.Bloodlink.Players
             var camera = cameraObject.AddComponent<Camera>();
             camera.enabled = false;
             camera.clearFlags = CameraClearFlags.SolidColor;
-            camera.backgroundColor = new Color(0.075f, 0.025f, 0.03f, 1f);
+            camera.backgroundColor = new Color(0.02f, 0.02f, 0.02f, 1f);
             camera.cullingMask = 1 << PreviewLayer;
             camera.fieldOfView = 34f;
             camera.nearClipPlane = 0.05f;
             camera.farClipPlane = 40f;
             camera.allowHDR = false;
             camera.allowMSAA = true;
-            var texture = new RenderTexture(384, 384, 16, RenderTextureFormat.ARGB32)
+            var texture = new RenderTexture(438, 600, 16, RenderTextureFormat.ARGB32)
             {
                 name = "Bloodlink V1 Appearance Preview",
                 antiAliasing = 2,
@@ -86,12 +88,17 @@ namespace ULTRAKILL.Bloodlink.Players
         public void Render(uint primary, uint secondary, uint lights, byte glow, byte weaponSlot, byte weaponVariation)
         {
             if (visual == null || modelRoot == null || camera == null) return;
-            if (AutoRotate) yaw = Mathf.Repeat(yaw + Time.unscaledDeltaTime * 18f, 360f);
+            float elapsed = lastRender < 0f ? 0f : Mathf.Clamp(Time.unscaledTime - lastRender, 0f, .15f);
+            lastRender = Time.unscaledTime;
+            if (AutoRotate) yaw = Mathf.Repeat(yaw + elapsed * 18f, 360f);
             modelRoot.localRotation = Quaternion.Euler(0f, yaw, 0f);
             visual.Push(new PlayerSnapshot
             {
                 PlayerId = uint.MaxValue,
                 PlayerName = string.Empty,
+                // A zero-initialized snapshot is a dead player to Animate().
+                // The preview must stay alive to hold its weapon and idle pose.
+                Health = 100,
                 Position = visual.transform.position,
                 Rotation = visual.transform.rotation,
                 ViewRotation = Quaternion.identity,
@@ -104,10 +111,15 @@ namespace ULTRAKILL.Bloodlink.Players
                 MovementFlags = 8,
                 Tick = ++tick
             });
+            // Weapons and effects are instantiated by the visual after Create().
+            // Keep them on the preview layer, or the preview camera never sees them.
+            SetLayerRecursively(visual.transform, PreviewLayer);
             var center = modelRoot.position + Vector3.up * 1f;
             camera.transform.position = center + new Vector3(0f, 0.16f, distance);
             camera.transform.rotation = Quaternion.LookRotation(center - camera.transform.position, Vector3.up);
-            camera.Render();
+            var active = RenderTexture.active;
+            try { camera.Render(); }
+            finally { RenderTexture.active = active; }
         }
 
         public void Dispose()

@@ -13,14 +13,36 @@ namespace ULTRAKILL.Bloodlink.Enemies
             var plugin = BloodlinkPlugin.Instance;
             if (current == null || plugin == null || !plugin.IsConnected || !plugin.IsHost) return;
 
+            // TrackPlayerIfAllowed calls the already-patched TrackPlayer. Do not
+            // choose a second target in its postfix or bounce between players.
+            var existing = RemoteLegacyTarget.Resolve(current);
+            if (existing != null && existing.ValidForLegacyTarget) return;
+            var local = MonoSingleton<NewMovement>.Instance;
             unchecked { targetChoice++; }
-            if ((targetChoice & 1) != 0) return;
+            if (local != null && !local.dead && (targetChoice & 1) != 0) return;
             RemotePlayerTargetProxy proxy;
             if (!RemotePlayerTargetProxy.TryGetNextLegacyTarget(out proxy) || proxy == null) return;
 
-            var remote = new EnemyTarget(proxy.transform);
-            remote.isPlayer = true;
-            current = remote;
+            current = proxy.LegacyTarget;
+        }
+    }
+
+    [HarmonyPatch(typeof(EnemyIdentifier), nameof(EnemyIdentifier.UpdateTarget))]
+    internal static class KeepLivingEnemyTargetPatch
+    {
+        private static void Prefix(EnemyIdentifier __instance, out EnemyTarget __state) => __state = __instance.target;
+
+        private static void Postfix(EnemyIdentifier __instance, EnemyTarget __state)
+        {
+            var plugin = BloodlinkPlugin.Instance;
+            if (plugin == null || !plugin.IsHost || !plugin.IsConnected || __instance.dead) return;
+            // Native UpdateTarget calls TrackPlayer repeatedly. Preserve a live
+            // assigned teammate unless the game chose a non-player target.
+            var next = __instance.target;
+            if (next == null || !next.isPlayer) return;
+            var previous = RemoteLegacyTarget.Resolve(__state);
+            if (previous != null && previous.ValidForLegacyTarget)
+                __instance.target = previous.LegacyTarget;
         }
     }
 
@@ -48,49 +70,28 @@ namespace ULTRAKILL.Bloodlink.Enemies
         private static bool Prefix(EnemyTarget __instance, ref Vector3 __result)
         {
             if (__instance == null || !__instance.isPlayer || __instance.targetTransform == null) return true;
-            var proxy = __instance.targetTransform.GetComponent<RemotePlayerTargetProxy>();
+            var proxy = RemotePlayerTargetProxy.At(__instance.targetTransform);
             if (proxy == null) return true;
             __result = proxy.Velocity;
             return false;
         }
     }
 
-    [HarmonyPatch(typeof(EnemyTarget), "get_headTransform")]
-    internal static class EnemyTargetHeadTransformPatch
+    // The game's formula, with the teammate's ground state instead of the host's.
+    [HarmonyPatch(typeof(EnemyTarget), nameof(EnemyTarget.PredictTargetPosition))]
+    internal static class EnemyTargetPredictionPatch
     {
-        private static bool Prefix(EnemyTarget __instance, ref Transform __result)
+        private static bool Prefix(EnemyTarget __instance, float time, bool includeGravity, bool assumeGroundMovement, ref Vector3 __result)
         {
-            if (__instance == null || !__instance.isPlayer || __instance.targetTransform == null) return true;
-            var proxy = __instance.targetTransform.GetComponent<RemotePlayerTargetProxy>();
+            var proxy = RemoteLegacyTarget.Resolve(__instance);
             if (proxy == null) return true;
-            __result = proxy.LegacyHeadTransform;
+            var travel = proxy.Velocity * time;
+            if (includeGravity && !proxy.IsGrounded) travel += .5f * Physics.gravity * (time * time);
+            var origin = proxy.Position;
+            __result = !assumeGroundMovement && Physics.Raycast(origin, travel, out var hit, travel.magnitude, LayerMaskDefaults.Get(LMD.Environment), QueryTriggerInteraction.Ignore)
+                ? hit.point : origin + travel;
             return false;
         }
     }
 
-    [HarmonyPatch(typeof(EnemyTarget), "get_isOnGround")]
-    internal static class EnemyTargetGroundedPatch
-    {
-        private static bool Prefix(EnemyTarget __instance, ref bool __result)
-        {
-            if (__instance == null || !__instance.isPlayer || __instance.targetTransform == null) return true;
-            var proxy = __instance.targetTransform.GetComponent<RemotePlayerTargetProxy>();
-            if (proxy == null) return true;
-            __result = proxy.IsGrounded;
-            return false;
-        }
-    }
-
-    [HarmonyPatch(typeof(EnemyTarget), "IsTargetTransform")]
-    internal static class EnemyTargetTransformPatch
-    {
-        private static bool Prefix(EnemyTarget __instance, Transform other, ref bool __result)
-        {
-            if (__instance == null || !__instance.isPlayer || __instance.targetTransform == null) return true;
-            var proxy = __instance.targetTransform.GetComponent<RemotePlayerTargetProxy>();
-            if (proxy == null) return true;
-            __result = other == proxy.transform;
-            return false;
-        }
-    }
 }

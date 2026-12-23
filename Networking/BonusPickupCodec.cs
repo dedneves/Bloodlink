@@ -145,12 +145,8 @@ namespace ULTRAKILL.Bloodlink.Networking
         {
             if (string.IsNullOrEmpty(path) || path.Length > MaxPathBytes)
                 throw new ArgumentException("Object path is empty or too long.", nameof(path));
-            foreach (var segment in path.Split('/'))
-            {
-                string objectName; int ordinal;
-                if (!StableHierarchyPath.TryDecodeSegment(segment, out objectName, out ordinal))
-                    throw new ArgumentException("Object path must contain stable named segments.", nameof(path));
-            }
+            if (!StableHierarchyPath.IsAddressablePath(path))
+                throw new ArgumentException("Object path must contain stable named segments.", nameof(path));
         }
     }
 }

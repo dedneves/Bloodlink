@@ -18,6 +18,7 @@ namespace ULTRAKILL.Bloodlink.Combat
             if (plugin == null || !plugin.IsConnected) return true;
             if (EnemySyncRegistry.IsApplyingAuthoritativeHealthFor(__instance)) return true;
             if (EnemySyncRegistry.IsReplayingAuthoritativeDamage) return false;
+            if (FireSync.DrawnBurn == __instance) return false;
             if (plugin.IsHost)
             {
                 plugin.ScaleEnemyDamageForCoop(ref multiplier);

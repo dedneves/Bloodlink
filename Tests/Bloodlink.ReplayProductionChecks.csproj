@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup><Compile Include="ReplayProductionChecks.cs" /><Compile Include="ReplayFixChecks.cs" /><Compile Include="ReplayCoverageChecks.cs" /></ItemGroup>
+  <ItemGroup>
+    <None Include="../Replays/ReplaySpawnPatch.cs" Link="ReplaySpawnPatch.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayVisuals.cs" Link="BloodlinkReplayVisuals.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayPovRig.cs" Link="BloodlinkReplayPovRig.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayEvents.cs" Link="BloodlinkReplayEvents.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplaySceneParticles.cs" Link="BloodlinkReplaySceneParticles.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayNativeHud.cs" Link="BloodlinkReplayNativeHud.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayPovHud.cs" Link="BloodlinkReplayPovHud.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayFriendHud.cs" Link="BloodlinkReplayFriendHud.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayRecorder.cs" Link="BloodlinkReplayRecorder.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/ReplayRecorderPaths.cs" Link="ReplayRecorderPaths.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayDiscovery.cs" Link="BloodlinkReplayDiscovery.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Replays/BloodlinkReplayObjectStates.cs" Link="BloodlinkReplayObjectStates.cs" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../UI/BloodlinkReplayNativeUi.cs" Link="BloodlinkReplayNativeUi.cs" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -2,16 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
-using System.Net;
-using System.Net.NetworkInformation;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
-using LiteNetLib;
 using UnityEngine;
 
 namespace ULTRAKILL.Bloodlink.Networking
 {
+    [Serializable]
     public sealed class PlayerSnapshot
     {
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
@@ -135,7 +134,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                 var animatorNormalizedTime = reader.ReadSingle();
                 var weaponAlternate = reader.ReadBoolean();
                 if (stream.Position != stream.Length) throw new InvalidDataException("Trailing bytes in player snapshot.");
-                if (id == 0 || tick == 0 || (movementFlags & 0xF0) != 0 ||
+                if (id == 0 || tick == 0 || (movementFlags & ~PlayerMovementFlags.All) != 0 ||
                     !IsFinite(position.x) || !IsFinite(position.y) || !IsFinite(position.z) ||
                     !IsFinite(velocity.x) || !IsFinite(velocity.y) || !IsFinite(velocity.z) ||
                     !IsFinite(rotation.x) || !IsFinite(rotation.y) || !IsFinite(rotation.z) || !IsFinite(rotation.w) ||
@@ -184,6 +183,9 @@ namespace ULTRAKILL.Bloodlink.Networking
 
     public sealed class DiscoveredLobby
     {
+        public string SteamLobbyId { get; internal set; }
+        public string MapName { get; internal set; }
+        public int PingMilliseconds { get; internal set; }
         public string Name { get; internal set; }
         public string HostName { get; internal set; }
         public int PlayerCount { get; internal set; }
@@ -193,36 +195,37 @@ namespace ULTRAKILL.Bloodlink.Networking
         public int Port { get; internal set; }
         public DateTime LastSeenUtc { get; internal set; }
     }
-    public sealed class NetworkService : ILiteNetEventListener, IDisposable
+    public sealed class NetworkService : IDisposable
     {
         private sealed class TransportPeer
         {
-            public LiteNetPeer LitePeer;
-            public int RelayPeerId;
+            public int SteamPeerId;
             public string Address;
-            public Action DisconnectAction;
-            public int Ping { get { return LitePeer != null ? LitePeer.Ping : 0; } }
-            public void Disconnect() { if (LitePeer != null) LitePeer.Disconnect(); else DisconnectAction?.Invoke(); }
+            public Action<bool> DisconnectAction;
+            public Func<int> ReadPing;
+            public int Ping { get { return ReadPing?.Invoke() ?? 0; } }
+            public void Disconnect(bool ban = false) { DisconnectAction?.Invoke(ban); }
             public override bool Equals(object obj)
             {
                 var other = obj as TransportPeer;
                 if (other == null) return false;
-                if (LitePeer != null || other.LitePeer != null) return LitePeer != null && LitePeer.Equals(other.LitePeer);
-                return RelayPeerId == other.RelayPeerId;
+                return SteamPeerId == other.SteamPeerId;
             }
             public override int GetHashCode()
             {
-                return LitePeer != null ? LitePeer.GetHashCode() : RelayPeerId;
+                return SteamPeerId;
             }
         }
 
         private struct PendingNetworkEvent
         {
+            // Either a callback or a received packet, the common case.
             public Action Callback;
+            public TransportPeer Peer;
+            public byte[] Packet;
             public int PayloadBytes;
         }
 
-        private const int UnreliableBacklogLimit = 512;
         private const int MaximumPendingNetworkEvents = 4096;
         private const int MaximumPendingNetworkBytes = 8 * 1024 * 1024;
         private const float PlayerHandshakeTimeoutSeconds = 12f;
@@ -233,7 +236,11 @@ namespace ULTRAKILL.Bloodlink.Networking
         {
             get { return "BLOODLINK-PROTOCOL-" + NetworkMessage.CurrentProtocolVersion; }
         }
-        private const float ReconnectReservationSeconds = 30f;
+        internal const float ReconnectReservationSeconds = 45f;
+        // One snapshot per rendered frame flooded the send budget on fast machines
+        // and overran the 12-sample smoothing buffer of the other players.
+        internal const double SnapshotInterval = 1d / 60d;
+        private const float LatencySampleSeconds = 0.5f;
         private readonly Queue<PendingNetworkEvent> pendingNetworkEvents = new Queue<PendingNetworkEvent>();
         private readonly object pendingNetworkEventsLock = new object();
         private int pendingNetworkBytes;
@@ -244,18 +251,16 @@ namespace ULTRAKILL.Bloodlink.Networking
         private volatile PlayerSnapshot latestLocalSnapshot;
         private volatile bool sceneSnapshotSyncReady = true;
         private volatile bool localSnapshotsDuringBarrier;
-        private System.Threading.Timer snapshotPumpTimer;
         private bool snapshotPumpEnabled;
         private long snapshotPumpLastTimestamp;
-        private double snapshotPumpHeartbeatElapsed;
+        private double snapshotPumpHeartbeatElapsed, snapshotPumpSendElapsed;
+        private float nextLatencySample;
         private readonly Dictionary<TransportPeer, uint> playerIds = new Dictionary<TransportPeer, uint>();
         private readonly Dictionary<TransportPeer, float> pendingPlayerHandshakes = new Dictionary<TransportPeer, float>();
         private readonly Dictionary<uint, string> playerNames = new Dictionary<uint, string>();
         private readonly Dictionary<uint, string> sessionTokenByPlayer = new Dictionary<uint, string>();
         private readonly Dictionary<uint, PlayerSnapshot> players = new Dictionary<uint, PlayerSnapshot>();
         private readonly Dictionary<uint, List<PlayerSnapshot>> playerSnapshotHistory = new Dictionary<uint, List<PlayerSnapshot>>();
-        private readonly Dictionary<uint, ulong> authorizedWeaponUnlocks = new Dictionary<uint, ulong>();
-        private readonly HashSet<uint> authoritativeWeaponInventoryInitialized = new HashSet<uint>();
         private readonly HashSet<uint> authoritativeVitalsInitialized = new HashSet<uint>();
         private readonly Dictionary<uint, uint> lastSnapshotTickByPlayer = new Dictionary<uint, uint>();
         private readonly Dictionary<uint, float> lastAcceptedMovementAt = new Dictionary<uint, float>();
@@ -270,23 +275,27 @@ namespace ULTRAKILL.Bloodlink.Networking
         private readonly SnapshotFreshnessTracker snapshotFreshness = new SnapshotFreshnessTracker();
         private readonly Dictionary<TransportPeer, int> lastLatencyByPeer = new Dictionary<TransportPeer, int>();
         private readonly LatencyWindow latencyWindow = new LatencyWindow(128);
-        private readonly List<LiteNetPeer> peerScratch = new List<LiteNetPeer>(4);
-        private readonly Dictionary<LiteNetPeer, TransportPeer> litePeerMap = new Dictionary<LiteNetPeer, TransportPeer>();
-        private readonly Dictionary<int, TransportPeer> relayPeerMap = new Dictionary<int, TransportPeer>();
-        private readonly List<DiscoveredLobby> discoveredLobbies = new List<DiscoveredLobby>();
-        private UnityRelayTransport relayTransport;
-        private LiteNetManager manager;
+        // Prediction buffers are used only while predictionLock is held. Separate
+        // snapshots preserve reentrant correction callbacks without per-packet lists.
+        private readonly List<uint> stalePredictionTicks = new List<uint>(192);
+        private readonly List<uint> correctionPredictionTicks = new List<uint>(192);
+        private readonly List<uint> acknowledgedPredictionTicks = new List<uint>(192);
+        private readonly Dictionary<int, TransportPeer> steamPeerMap = new Dictionary<int, TransportPeer>();
+        private readonly HashSet<string> kickedSessionTokens = new HashSet<string>();
+        private readonly Dictionary<TransportPeer, float> pendingKicks = new Dictionary<TransportPeer, float>();
+        private IOnlineTransport steamTransport;
+        public bool IsSteamSession { get; private set; }
+        public bool IsSteamTransportReady => IsSteamSession && steamTransport != null;
         private volatile TransportPeer hostPeer;
-        private string relayJoinCode;
-        private bool relayTransportActive;
         private volatile bool isHost;
-        private bool isDiscovering;
         private int maxPlayers = 4;
         private uint nextPlayerId = 2;
         private uint sequence;
         private volatile uint snapshotTick;
         private float diagnosticsAccumulator;
         private float networkTimeSeconds;
+        private const float DepartedSnapshotSeconds = 2f;
+        private readonly Dictionary<uint, float> departedAt = new Dictionary<uint, float>();
         private long sentBytesWindow;
         private long receivedBytesWindow;
         private long sentPacketsWindow;
@@ -300,13 +309,9 @@ namespace ULTRAKILL.Bloodlink.Networking
         private string connectionKey = DefaultConnectionKey;
         private string clientSessionToken;
         private bool requiresPassword;
-        private string clientAddress;
-        private int clientPort;
-        private bool reconnectEnabled;
         private bool clientEverWelcomed;
         private bool connectAttemptPending;
-        private int reconnectAttempts;
-        private float reconnectDelayTimer;
+        private string lostSessionToken;
         private uint localPlayerId = 1;
         private Vector3 currentPosition;
         private Quaternion currentRotation = Quaternion.identity;
@@ -324,23 +329,16 @@ namespace ULTRAKILL.Bloodlink.Networking
         private byte currentGlowIntensity = PlayerAppearanceColor.DefaultGlow;
 
         public bool IsRunning { get; private set; }
-        public bool IsRelaySession { get { return relayTransportActive; } }
-        public bool IsDiscovering { get { return IsRunning && isDiscovering; } }
+
         public bool IsHost { get { return IsRunning && isHost; } }
         public bool IsConnected { get; private set; }
-        public bool IsReconnecting { get { return !isHost && reconnectEnabled && clientEverWelcomed && !IsConnected; } }
-        public bool CanRetryConnection
-        {
-            get { return IsRunning && !isHost && !isDiscovering && !IsConnected && !clientEverWelcomed &&
-                !connectAttemptPending && hostPeer == null; }
-        }
-        public int ReconnectAttempts { get { return reconnectAttempts; } }
         public float NetworkTimeSeconds { get { return networkTimeSeconds; } }
         public uint LocalPlayerId { get { return localPlayerId; } }
         public int ListenPort { get; private set; }
+        public int PlayerLimit => maxPlayers;
         public ushort MaximumPlayerHealth { get; set; } = 100;
         public string LastError { get; private set; }
-        public string RelayJoinCode { get { return relayJoinCode; } }
+
         public int PingMilliseconds
         {
             get
@@ -352,7 +350,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                 return total / lastLatencyByPeer.Count;
             }
         }
-        private int ConnectedPeerCount { get { return relayTransportActive ? (relayTransport != null ? relayTransport.PeerCount : 0) : (manager != null ? manager.ConnectedPeersCount : 0); } }
+        private int ConnectedPeerCount { get { return steamTransport != null ? steamTransport.PeerCount : 0; } }
         public int Rtt95Milliseconds { get { return latencyWindow.Percentile95; } }
         public float JitterMilliseconds { get { return jitterEwma; } }
         public float PacketLossPercent { get { return observedSnapshots + lostSnapshots == 0 ? 0f : 100f * lostSnapshots / (observedSnapshots + lostSnapshots); } }
@@ -375,22 +373,14 @@ namespace ULTRAKILL.Bloodlink.Networking
             currentLightColor = lightColor & 0xFFFFFF;
             currentGlowIntensity = glowIntensity;
         }
-        public IReadOnlyList<DiscoveredLobby> DiscoveredLobbies { get { return discoveredLobbies; } }
         public string LobbyName { get; set; } = "Bloodlink Room";
+        public string LobbyMapName { get; set; } = "";
         public bool IsPublic { get; set; } = true;
         public IReadOnlyDictionary<uint, PlayerSnapshot> Players { get { return players; } }
         public uint LocalSnapshotTick { get { return snapshotTick; } }
         public bool HasFreshPlayerSnapshot(uint playerId, float maximumAgeSeconds)
         {
             return snapshotFreshness.IsFresh(playerId, networkTimeSeconds, maximumAgeSeconds);
-        }
-        public void AuthorizeWeaponUnlock(uint playerId, byte slot, byte variation)
-        {
-            if (!isHost || playerId == 0 || slot == 0 || slot > WeaponInventoryPolicy.Slots ||
-                variation >= WeaponInventoryPolicy.VariationsPerSlot) return;
-            ulong mask;
-            authorizedWeaponUnlocks.TryGetValue(playerId, out mask);
-            authorizedWeaponUnlocks[playerId] = WeaponInventoryPolicy.Add(mask, slot, variation);
         }
         public bool TryGetPlayerSnapshotAtTick(uint playerId, uint tick, out PlayerSnapshot snapshot)
         {
@@ -423,6 +413,17 @@ namespace ULTRAKILL.Bloodlink.Networking
                 if (pair.Value == playerId) return Mathf.Clamp(pair.Key.Ping * 0.0005f, 0f, 0.25f);
             return 0f;
         }
+        public ulong SteamUserId(uint playerId)
+        {
+            if (playerId == LocalPlayerId) return Steamworks.SteamClient.SteamId.Value;
+#if BLOODLINK_LOCAL_TEST
+            // Both local windows run under the same Steam account: show that
+            // account's avatar/profile for every participant of the session.
+            if (IsLocalTestSession && players.ContainsKey(playerId)) return Steamworks.SteamClient.IsValid ? Steamworks.SteamClient.SteamId.Value : 0;
+#endif
+            foreach (var pair in playerIds) if (pair.Value == playerId) return (steamTransport as SteamTransport)?.UserId(pair.Key.SteamPeerId) ?? 0;
+            return 0;
+        }
         public event Action<PlayerSnapshot> PlayerJoined;
         public event Action<uint> PlayerLeft;
         public event Action<PlayerLifecycleUpdate> PlayerLifecycleChanged;
@@ -431,197 +432,107 @@ namespace ULTRAKILL.Bloodlink.Networking
         public event Action<string> StatusChanged;
         public event Action<uint, MessageType, byte[]> MessageReceived;
 
-        internal static bool TryParseIPv4BindAddress(string requestedAddress, out IPAddress address)
+        public async Task StartSteamHostAsync(SteamRuntime runtime, SteamLobbyService lobby, int playerLimit,
+            string playerName, string roomPassword, bool visible)
         {
-            address = null;
-            IPAddress parsed;
-            if (string.IsNullOrWhiteSpace(requestedAddress) || !IPAddress.TryParse(requestedAddress.Trim(), out parsed) ||
-                parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
-            address = parsed;
-            return true;
+            PrepareSession(true, playerName, playerLimit, roomPassword, null);
+            IsSteamSession = true; IsPublic = visible;
+            SetStatus("Preparing P2P connection...");
+            try
+            {
+                await runtime.Await(runtime.SignInAsync(playerName), "sign in");
+                if (!IsRunning || !IsSteamSession) throw new OperationCanceledException();
+                await runtime.Await(lobby.CreateAsync(LobbyName, playerName, LobbyMapName, maxPlayers, visible, requiresPassword), "create room");
+                if (!IsRunning || !IsSteamSession) { lobby.Close(); throw new OperationCanceledException(); }
+                OpenTransport(new SteamTransport(runtime, lobby, true, connectionKey));
+                SetStatus("Hosting P2P room. Players can join from the room list.");
+            }
+            catch { if (IsSteamSession) Stop(); lobby.Close(); throw; }
         }
 
-        public void StartHost(int port, int playerLimit, string playerName, string password = "", bool isPublic = true,
-            string bindAddress = "0.0.0.0")
+        public async Task StartSteamClientAsync(SteamRuntime runtime, SteamLobbyService lobby, string lobbyId,
+            string playerName, string roomPassword, string resumeToken = null)
         {
-            Stop();
-            LastError = null;
-            if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
-            IPAddress bindIPv4;
-            if (!TryParseIPv4BindAddress(bindAddress, out bindIPv4))
-                throw new ArgumentException("Enter a valid IPv4 bind address, or 0.0.0.0 to listen on all adapters.", nameof(bindAddress));
+            PrepareSession(false, playerName, 4, roomPassword, resumeToken);
+            IsSteamSession = true;
+            SetStatus("Joining P2P room...");
+            try
+            {
+                await runtime.Await(runtime.SignInAsync(playerName), "sign in");
+                if (!IsRunning || !IsSteamSession) throw new OperationCanceledException();
+                await runtime.Await(lobby.JoinAsync(lobbyId), "join room");
+                if (!IsRunning || !IsSteamSession) { lobby.Close(); throw new OperationCanceledException(); }
+                OpenTransport(new SteamTransport(runtime, lobby, false, connectionKey));
+            }
+            catch { if (IsSteamSession) Stop(); lobby.Close(); throw; }
+        }
+
+#if BLOODLINK_LOCAL_TEST
+        // Test-only: two game processes on the same PC over 127.0.0.1.
+        // No Steam lobby, no password, never bound to a LAN/public interface.
+        public bool IsLocalTestSession { get; private set; }
+        public void StartLocalTest(bool host, string playerName, string resumeToken = null)
+        {
+            StartWithTransport(() => new LoopbackTransport(host), host, playerName, 4, "", resumeToken);
+            IsLocalTestSession = true; ListenPort = LoopbackTransport.Port;
+            SetStatus(host ? "LOCAL TEST: hosting on 127.0.0.1:" + LoopbackTransport.Port + "." : "LOCAL TEST: joining 127.0.0.1:" + LoopbackTransport.Port + "...");
+        }
+#endif
+
+        // Every way into a session goes through these three steps.
+        internal void StartWithTransport(Func<IOnlineTransport> open, bool host, string playerName, int playerLimit, string password, string resumeToken = null)
+        {
+            PrepareSession(host, playerName, playerLimit, password, resumeToken);
+            try { OpenTransport(open()); }
+            catch { Stop(); throw; }
+        }
+
+        private void PrepareSession(bool host, string playerName, int playerLimit, string password, string resumeToken)
+        {
+            Stop(); LastError = null; RoomClosed = false;
             maxPlayers = Math.Max(2, Math.Min(4, playerLimit));
-            localPlayerName = SanitizeName(playerName, "Host");
-            connectionKey = BuildConnectionKey(password);
-            requiresPassword = !string.IsNullOrEmpty(password);
-            IsPublic = isPublic;
-            isHost = true;
-            localPlayerId = 1;
-            ListenPort = port;
-            manager = new LiteNetManager(this) { BroadcastReceiveEnabled = true, UnconnectedMessagesEnabled = true, UpdateTime = 5 };
-            if (!manager.Start(bindIPv4, IPAddress.IPv6Any, port))
-            {
-                manager = null;
-                throw new InvalidOperationException("Could not bind UDP " + bindIPv4 + ":" + port + ". Check that this IPv4 address belongs to an active adapter, the port is free, and firewall rules allow it.");
-            }
-            players[localPlayerId] = new PlayerSnapshot { PlayerId = localPlayerId, PlayerName = localPlayerName };
-            IsRunning = true;
-            IsConnected = true;
-            StartSnapshotPump();
-            SetStatus("Hosting LiteNetLib UDP session on port " + port);
+            localPlayerName = SanitizeName(playerName, host ? "Host" : "Player");
+            connectionKey = BuildConnectionKey(password); requiresPassword = !string.IsNullOrEmpty(password);
+            isHost = host; localPlayerId = 1; ListenPort = 0;
+            if (host) players[localPlayerId] = new PlayerSnapshot { PlayerId = localPlayerId, PlayerName = localPlayerName };
+            else { clientSessionToken = resumeToken ?? CreateSessionToken(); connectAttemptPending = true; }
+            IsRunning = true; IsConnected = false;
         }
 
-        public void StartClient(string address, int port, string playerName, string password = "")
+        private void OpenTransport(IOnlineTransport transport)
         {
-            if (isHost) throw new InvalidOperationException("Stop hosting before connecting to another room.");
-            if (IsRunning && !isDiscovering)
-                throw new InvalidOperationException("A connection is already active or in progress. Disconnect before joining another room.");
-            if (!isDiscovering) Stop();
-            LastError = null;
-            if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
-            if (string.IsNullOrWhiteSpace(address)) throw new ArgumentException("Enter the host IP address.", nameof(address));
-            localPlayerName = SanitizeName(playerName, "Player");
-            clientSessionToken = CreateSessionToken();
-            connectionKey = BuildConnectionKey(password);
-            requiresPassword = !string.IsNullOrEmpty(password);
-            clientAddress = address.Trim();
-            clientPort = port;
-            reconnectEnabled = true;
-            clientEverWelcomed = false;
-            connectAttemptPending = true;
-            reconnectAttempts = 0;
-            reconnectDelayTimer = 0f;
-            isHost = false;
-            ListenPort = 0;
-            isDiscovering = false;
-            if (manager == null)
-            {
-                manager = new LiteNetManager(this) { BroadcastReceiveEnabled = true, UnconnectedMessagesEnabled = true, UpdateTime = 5 };
-                if (!manager.Start(0))
-                {
-                    manager = null;
-                    throw new InvalidOperationException("Could not open the local UDP socket.");
-                }
-            }
-            IsRunning = true;
-            try
-            {
-                manager.Connect(clientAddress, clientPort, connectionKey);
-                StartSnapshotPump();
-                SetStatus("Connecting to " + address + ":" + port);
-            }
-            catch
-            {
-                Stop();
-                throw;
-            }
+            steamTransport = transport;
+            AttachSteamEvents(transport); IsConnected = isHost; StartSnapshotPump();
         }
 
-        public async Task<string> StartRelayHostAsync(string projectId, int playerLimit, string playerName)
+        private void AttachSteamEvents(IOnlineTransport transport)
         {
-            Stop();
-            LastError = null;
-            maxPlayers = Math.Max(2, Math.Min(4, playerLimit));
-            localPlayerName = SanitizeName(playerName, "Host");
-            connectionKey = DefaultConnectionKey;
-            requiresPassword = false;
-            IsPublic = false;
-            isHost = true;
-            relayTransportActive = true;
-            localPlayerId = 1;
-            ListenPort = 0;
-            relayTransport = new UnityRelayTransport();
-            AttachRelayEvents(relayTransport);
-            players[localPlayerId] = new PlayerSnapshot { PlayerId = localPlayerId, PlayerName = localPlayerName };
-            IsRunning = true;
-            IsConnected = true;
-            StartSnapshotPump();
-            SetStatus("Signing in and creating a Unity Relay allocation...");
-            try
+            transport.PeerConnected += id =>
             {
-                relayJoinCode = await relayTransport.StartHostAsync(projectId, maxPlayers);
-                if (!IsRunning) throw new InvalidOperationException("Unity Relay hosting was cancelled before allocation completed.");
-                SetStatus("Hosting Unity Relay room. Join code: " + relayJoinCode);
-                return relayJoinCode;
-            }
-            catch (Exception ex)
-            {
-                LastError = "Unity Relay host setup failed: " + ex.Message;
-                Stop();
-                throw;
-            }
-        }
-
-        public async Task StartRelayClientAsync(string projectId, string joinCode, string playerName)
-        {
-            if (isHost) throw new InvalidOperationException("Stop hosting before joining a Unity Relay room.");
-            if (IsRunning && !isDiscovering)
-                throw new InvalidOperationException("A connection is already active or in progress. Disconnect before joining another room.");
-            Stop();
-            LastError = null;
-            if (string.IsNullOrWhiteSpace(joinCode)) throw new ArgumentException("Enter the Unity Relay join code.", nameof(joinCode));
-            localPlayerName = SanitizeName(playerName, "Player");
-            clientSessionToken = CreateSessionToken();
-            connectionKey = DefaultConnectionKey;
-            requiresPassword = false;
-            clientEverWelcomed = false;
-            connectAttemptPending = true;
-            reconnectEnabled = false;
-            isHost = false;
-            relayTransportActive = true;
-            ListenPort = 0;
-            relayTransport = new UnityRelayTransport();
-            AttachRelayEvents(relayTransport);
-            IsRunning = true;
-            StartSnapshotPump();
-            SetStatus("Signing in and joining Unity Relay...");
-            try
-            {
-                await relayTransport.StartClientAsync(projectId, joinCode);
-                if (!IsRunning) throw new InvalidOperationException("Unity Relay join was cancelled before connection completed.");
-            }
-            catch (Exception ex)
-            {
-                LastError = "Unity Relay join failed: " + ex.Message;
-                Stop();
-                throw;
-            }
-        }
-
-        private void AttachRelayEvents(UnityRelayTransport transport)
-        {
-            transport.PeerConnected += id => EnqueueNetworkEvent(() => HandlePeerConnected(GetRelayPeer(id)));
-            transport.PeerDisconnected += id => EnqueueNetworkEvent(() => HandlePeerDisconnected(GetRelayPeer(id), "Relay connection closed."));
+                var peer = GetSteamPeer(id);
+                EnqueueNetworkEvent(() => HandlePeerConnected(peer));
+            };
+            transport.PeerDisconnected += (id, cause) => { var peer = GetSteamPeer(id); EnqueueNetworkEvent(() => HandlePeerDisconnected(peer, cause)); };
             transport.PacketReceived += (id, bytes) =>
             {
                 TransportPeer peer;
-                if (!relayPeerMap.TryGetValue(id, out peer)) return;
-                EnqueueNetworkEvent(() => Process(peer, bytes));
+                if (!steamPeerMap.TryGetValue(id, out peer)) return;
+                if (!EnqueueNetworkEvent(null, bytes.Length, peer, bytes))
+                    transport.Disconnect(id);
             };
         }
 
-        private TransportPeer GetRelayPeer(int id)
+        private TransportPeer GetSteamPeer(int id)
         {
             TransportPeer peer;
-            if (!relayPeerMap.TryGetValue(id, out peer))
+            if (!steamPeerMap.TryGetValue(id, out peer))
             {
-                peer = new TransportPeer { RelayPeerId = id, Address = "Unity Relay player " + id,
-                    DisconnectAction = () => { if (relayTransport != null) relayTransport.Disconnect(id); } };
-                relayPeerMap[id] = peer;
+                peer = new TransportPeer { SteamPeerId = id, Address = "Steam player " + id,
+                    ReadPing = () => steamTransport?.Ping(id) ?? 0,
+                    DisconnectAction = ban => steamTransport?.Disconnect(id, ban) };
+                steamPeerMap[id] = peer;
             }
             return peer;
-        }
-
-        private TransportPeer GetLitePeer(LiteNetPeer peer)
-        {
-            if (peer == null) return null;
-            TransportPeer wrapped;
-            if (!litePeerMap.TryGetValue(peer, out wrapped))
-            {
-                wrapped = new TransportPeer { LitePeer = peer, Address = peer.Address.ToString() };
-                litePeerMap[peer] = wrapped;
-            }
-            return wrapped;
         }
 
         public void Update(float deltaTime, Vector3 localPosition, Quaternion localRotation, Vector3 localVelocity)
@@ -636,28 +547,29 @@ namespace ULTRAKILL.Bloodlink.Networking
 
         public void Update(float deltaTime, Vector3 localPosition, Quaternion localRotation, Vector3 localVelocity, byte movementFlags, byte weaponSlot, byte weaponVariation, int health, Quaternion viewRotation, string weaponName = null, ulong weaponInventoryMask = 0, bool hasLocalPlayer = true, int animatorStateHash = 0, float animatorNormalizedTime = 0f, bool weaponAlternate = false)
         {
-            if (!IsRunning || (!relayTransportActive && manager == null)) return;
+            if (!IsRunning || steamTransport == null) return;
             try
             {
-                // LiteNetLib delivers listener callbacks only when PollEvents is
-                // called unless UnsyncedEvents is enabled. Keep callbacks on the
-                // Unity thread, then drain our bounded queue below.
-                if (relayTransportActive) relayTransport?.Update();
-                else manager.PollEvents();
+                // Pump Steam receives with a fixed per-frame budget, then dispatch protocol events.
+                steamTransport?.Update();
             }
-            catch (Exception ex)
-            {
-                LastError = "Network event polling failed: " + ex.Message;
-            }
+            catch (Exception ex) { LoseSession(ex.Message, !(ex is RoomClosedException)); return; }
             DrainPendingNetworkEvents();
+            if (!IsRunning || steamTransport == null) return;
             networkTimeSeconds += Math.Max(0f, deltaTime);
-            if (relayTransportActive && snapshotPumpTimer == null) PumpNetworkSnapshots(null);
+            if (networkTimeSeconds >= nextLatencySample)
+            {
+                nextLatencySample = networkTimeSeconds + LatencySampleSeconds;
+                foreach (var peer in steamPeerMap.Values) HandleNetworkLatencyUpdate(peer, peer.Ping);
+            }
+            PumpNetworkSnapshots();
             if (isHost)
             {
+                if (pendingKicks.Count > 0) foreach (var kick in pendingKicks.ToArray())
+                    if (networkTimeSeconds >= kick.Value) { pendingKicks.Remove(kick.Key); kick.Key.Disconnect(true); }
                 RemoveExpiredReconnectReservations();
                 RemoveExpiredPlayerHandshakes();
             }
-            UpdateReconnect(deltaTime);
             currentPosition = localPosition;
             currentRotation = localRotation;
             currentVelocity = localVelocity;
@@ -722,18 +634,16 @@ namespace ULTRAKILL.Bloodlink.Networking
             lock (snapshotPumpLock)
             {
                 snapshotPumpEnabled = true;
-                snapshotPumpHeartbeatElapsed = 0d;
+                snapshotPumpHeartbeatElapsed = 0d; snapshotPumpSendElapsed = SnapshotInterval;
                 snapshotPumpLastTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (snapshotPumpTimer != null) snapshotPumpTimer.Dispose();
-                snapshotPumpTimer = relayTransportActive ? null : new System.Threading.Timer(PumpNetworkSnapshots, null, 0, 16);
             }
         }
 
-        private void PumpNetworkSnapshots(object state)
+        private void PumpNetworkSnapshots()
         {
             lock (snapshotPumpLock)
             {
-                if (!snapshotPumpEnabled || !IsRunning || (!relayTransportActive && manager == null)) return;
+                if (!snapshotPumpEnabled || !IsRunning || steamTransport == null) return;
                 try
                 {
                     var now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -746,13 +656,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                         var ping = BitConverter.GetBytes(Environment.TickCount);
                         if (isHost)
                         {
-                            if (relayTransportActive) BroadcastUnreliable(MessageType.Ping, ping);
-                            else
-                            {
-                                manager.GetConnectedPeers(peerScratch);
-                                foreach (var peer in peerScratch) Send(GetLitePeer(peer), MessageType.Ping, ping, DeliveryMethod.Unreliable);
-                                peerScratch.Clear();
-                            }
+                            BroadcastUnreliable(MessageType.Ping, ping);
                         }
                         else if (IsConnected && hostPeer != null)
                         {
@@ -763,6 +667,10 @@ namespace ULTRAKILL.Bloodlink.Networking
                     if (!sceneSnapshotSyncReady && !localSnapshotsDuringBarrier) return;
                     var latest = System.Threading.Interlocked.CompareExchange(ref latestLocalSnapshot, null, null);
                     if (latest == null) return;
+                    // Half a millisecond of slack keeps a steady 60 FPS at one snapshot a frame.
+                    snapshotPumpSendElapsed += Math.Max(0d, elapsed);
+                    if (snapshotPumpSendElapsed < SnapshotInterval - 0.0005d) return;
+                    snapshotPumpSendElapsed = Math.Min(snapshotPumpSendElapsed - SnapshotInterval, SnapshotInterval);
                     var snapshot = latest.Clone();
                     unchecked { snapshotTick++; }
                     if (snapshotTick == 0) snapshotTick = 1;
@@ -773,7 +681,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                         {
                             lock (diagnosticsLock) sentSnapshotsWindow++;
                         }
-                        BroadcastSnapshot(snapshot, null);
+                        BroadcastSnapshot(snapshot);
                     }
                     else if (IsConnected && hostPeer != null)
                     {
@@ -816,10 +724,11 @@ namespace ULTRAKILL.Bloodlink.Networking
             {
                 predictedLocalPositionsByTick[tick] = position;
                 if (predictedLocalPositionsByTick.Count <= 180) return;
-                var staleTicks = new List<uint>();
+                var staleTicks = stalePredictionTicks; staleTicks.Clear();
                 foreach (var savedTick in predictedLocalPositionsByTick.Keys)
                     if (unchecked((int)(tick - savedTick)) > 120) staleTicks.Add(savedTick);
                 foreach (var staleTick in staleTicks) predictedLocalPositionsByTick.Remove(staleTick);
+                staleTicks.Clear();
             }
         }
 
@@ -830,156 +739,106 @@ namespace ULTRAKILL.Bloodlink.Networking
             {
                 // Acknowledge corrections already applied to the current player so
                 // a batch of old snapshots cannot apply the same displacement again.
-                var ticks = new List<uint>(predictedLocalPositionsByTick.Keys);
+                var ticks = correctionPredictionTicks; ticks.Clear(); ticks.AddRange(predictedLocalPositionsByTick.Keys);
                 foreach (var tick in ticks) predictedLocalPositionsByTick[tick] += correction;
+                ticks.Clear();
             }
         }
 
-        private void UpdateReconnect(float deltaTime)
+        internal void ResetLocalPrediction()
         {
-            if (isHost || !reconnectEnabled || !clientEverWelcomed || IsConnected || hostPeer != null || connectAttemptPending || manager == null) return;
-            reconnectDelayTimer -= Math.Max(0f, deltaTime);
-            if (reconnectDelayTimer > 0f) return;
-            connectAttemptPending = true;
-            reconnectAttempts++;
-            try
+            lock (snapshotPumpLock)
             {
-                manager.Connect(clientAddress, clientPort, connectionKey);
-                SetStatus("Reconnecting to " + clientAddress + ":" + clientPort + " (attempt " + reconnectAttempts + ")");
-            }
-            catch (Exception ex)
-            {
-                connectAttemptPending = false;
-                ScheduleReconnect("Reconnect attempt failed: " + ex.Message);
+                System.Threading.Interlocked.Exchange(ref latestLocalSnapshot, null);
+                lock (predictionLock) predictedLocalPositionsByTick.Clear();
             }
         }
 
-        private void ScheduleReconnect(string reason)
+        // The client's line to the host is gone. Everything is released; the token is
+        // kept only when the same room may take this player back into its seat.
+        private void LoseSession(string reason, bool recoverable)
         {
-            if (!reconnectEnabled || !clientEverWelcomed) return;
-            reconnectDelayTimer = ReconnectBackoff.DelaySeconds(reconnectAttempts);
-            SetStatus(reason + " Retrying in " + reconnectDelayTimer.ToString("0") + " s.");
+            var token = !isHost && clientEverWelcomed && recoverable ? clientSessionToken : null;
+            if (!isHost && clientEverWelcomed) { IsConnected = false; ClearDisconnectedRemotePlayers(); }
+            Stop(token != null);
+            lostSessionToken = token; RoomClosed = !recoverable; LastError = reason;
+            SetStatus(reason);
+        }
+        // The host ended or refused the last session; trying again cannot help.
+        public bool RoomClosed { get; private set; }
+        // Hands out the seat of a session that dropped, once.
+        public bool TakeLostSession(out string resumeToken)
+        {
+            resumeToken = lostSessionToken; lostSessionToken = null;
+            return resumeToken != null;
+        }
+
+        // Player ids are never reused, so what the host granted to one goes with it.
+        private void ForgetSeat(uint playerId)
+        {
+            authoritativeVitalsInitialized.Remove(playerId);
+            latestLifecycleByPlayer.Remove(playerId);
+            lifecycleEventTickByPlayer.Remove(playerId);
+            respawnMovementGraceUntil.Remove(playerId);
         }
 
         private void RemoveExpiredReconnectReservations()
         {
             expiredReconnectPlayerIds.Clear();
             reconnectReservations.RemoveExpired(networkTimeSeconds, expiredReconnectPlayerIds);
-            for (var i = 0; i < expiredReconnectPlayerIds.Count; i++)
-            {
-                var playerId = expiredReconnectPlayerIds[i];
-                authorizedWeaponUnlocks.Remove(playerId);
-                authoritativeWeaponInventoryInitialized.Remove(playerId);
-                authoritativeVitalsInitialized.Remove(playerId);
-                latestLifecycleByPlayer.Remove(playerId);
-                lifecycleEventTickByPlayer.Remove(playerId);
-            }
+            foreach (var playerId in expiredReconnectPlayerIds) ForgetSeat(playerId);
             expiredReconnectPlayerIds.Clear();
-        }
-
-        public void DiscoverLan(int port)
-        {
-            if (port < 1 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
-            if (isHost) throw new InvalidOperationException("The host cannot search for rooms while hosting.");
-            if (IsRunning && !isDiscovering)
-                throw new InvalidOperationException("Disconnect from the current session before searching for LAN rooms.");
-            if (manager == null)
-            {
-                manager = new LiteNetManager(this) { BroadcastReceiveEnabled = true, UnconnectedMessagesEnabled = true, UpdateTime = 5 };
-                if (!manager.Start(0)) { manager = null; throw new InvalidOperationException("Could not open UDP for LAN discovery."); }
-                IsRunning = true;
-            }
-            discoveredLobbies.Clear();
-            isDiscovering = true;
-            SendDiscoveryProbes(port);
-            SetStatus("Searching for LAN rooms on UDP port " + port);
-        }
-
-        private void SendDiscoveryProbes(int port)
-        {
-            var frame = new NetworkMessage(MessageType.DiscoveryRequest, NextSequence(), Array.Empty<byte>()).Encode();
-            manager.SendBroadcast(frame, port);
-            CountSent(frame.Length, 1);
-            // Limited broadcast may not loop back on Windows; this also supports a same-machine host.
-            manager.SendUnconnectedMessage(frame, new IPEndPoint(IPAddress.Loopback, port));
-            CountSent(frame.Length, 1);
-            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (adapter.OperationalStatus != OperationalStatus.Up) continue;
-                IPInterfaceProperties properties;
-                try { properties = adapter.GetIPProperties(); }
-                catch { continue; }
-                foreach (var address in properties.UnicastAddresses)
-                {
-                    if (address.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork || address.IPv4Mask == null) continue;
-                    var ipBytes = address.Address.GetAddressBytes();
-                    var maskBytes = address.IPv4Mask.GetAddressBytes();
-                    var broadcastBytes = new byte[4];
-                    for (var i = 0; i < broadcastBytes.Length; i++) broadcastBytes[i] = (byte)(ipBytes[i] | (byte)~maskBytes[i]);
-                    var broadcastAddress = new IPAddress(broadcastBytes);
-                    if (IPAddress.IsLoopback(address.Address)) continue;
-                    manager.SendUnconnectedMessage(frame, new IPEndPoint(broadcastAddress, port));
-                    CountSent(frame.Length, 1);
-                }
-            }
-        }
-
-        public void JoinDiscovered(DiscoveredLobby lobby, string playerName, string password = "")
-        {
-            if (lobby == null) throw new ArgumentNullException(nameof(lobby));
-            StartClient(lobby.Address, lobby.Port, playerName, password);
-        }
-
-        public bool RequestReconnect()
-        {
-            if (isHost || !reconnectEnabled || !clientEverWelcomed || !IsConnected || hostPeer == null) return false;
-            var peer = hostPeer;
-            hostPeer = null;
-            IsConnected = false;
-            connectAttemptPending = false;
-            ScheduleReconnect("Reconnecting to the current host.");
-            if (peer.LitePeer != null) peer.LitePeer.Disconnect();
-            return true;
         }
 
         public bool SendToHost(MessageType type, byte[] payload)
         {
             if (isHost || !IsConnected || hostPeer == null) return false;
-            Send(hostPeer, type, payload ?? Array.Empty<byte>(), DeliveryMethod.ReliableOrdered);
-            return true;
+            return Send(hostPeer, type, payload ?? Array.Empty<byte>(), DeliveryMethod.ReliableOrdered);
         }
 
         public bool SendUnreliableToHost(MessageType type, byte[] payload)
         {
             if (isHost || !IsConnected || hostPeer == null) return false;
-            Send(hostPeer, type, payload ?? Array.Empty<byte>(), DeliveryMethod.Unreliable);
-            return true;
+            return Send(hostPeer, type, payload ?? Array.Empty<byte>(), DeliveryMethod.Unreliable);
         }
 
         public void SendToPlayer(uint playerId, MessageType type, byte[] payload)
         {
-            if (!isHost || (!relayTransportActive && manager == null)) return;
+            if (!isHost || steamTransport == null) return;
             foreach (var pair in playerIds)
                 if (pair.Value == playerId) { Send(pair.Key, type, payload ?? Array.Empty<byte>(), DeliveryMethod.ReliableOrdered); return; }
         }
 
+        public bool KickPlayer(uint playerId)
+        {
+            if (!isHost || playerId == LocalPlayerId) return false;
+            foreach (var pair in playerIds)
+            {
+                if (pair.Value != playerId) continue;
+                string token;
+                if (sessionTokenByPlayer.TryGetValue(playerId, out token)) kickedSessionTokens.Add(token);
+                sessionTokenByPlayer.Remove(playerId);
+                Send(pair.Key, MessageType.Kicked, Array.Empty<byte>(), DeliveryMethod.ReliableOrdered);
+                pendingKicks[pair.Key] = networkTimeSeconds + 0.5f;
+                return true;
+            }
+            return false;
+        }
+
         public void BroadcastReliable(MessageType type, byte[] payload)
         {
-            if (!isHost || (!relayTransportActive && manager == null)) return;
+            if (!isHost || steamTransport == null) return;
             var frame = Frame(type, payload ?? Array.Empty<byte>());
             CountSent(frame.Length, ConnectedPeerCount);
-            if (relayTransportActive) relayTransport.SendToAll(frame, IsCombatMessage(type) ? DeliveryMethod.ReliableUnordered : DeliveryMethod.ReliableOrdered);
-            else manager.SendToAll(frame, IsCombatMessage(type) ? DeliveryMethod.ReliableUnordered : DeliveryMethod.ReliableOrdered);
-            if (!relayTransportActive && IsImmediateMessage(type)) manager.TriggerUpdate();
+            steamTransport.SendToAll(frame, IsCombatMessage(type) ? DeliveryMethod.ReliableUnordered : DeliveryMethod.ReliableOrdered);
         }
 
         public void BroadcastUnreliable(MessageType type, byte[] payload)
         {
-            if (!isHost || (!relayTransportActive && manager == null)) return;
+            if (!isHost || steamTransport == null) return;
             var frame = Frame(type, payload ?? Array.Empty<byte>());
             CountSent(frame.Length, ConnectedPeerCount);
-            if (relayTransportActive) relayTransport.SendToAll(frame, DeliveryMethod.Unreliable);
-            else manager.SendToAll(frame, DeliveryMethod.Unreliable);
+            steamTransport.SendToAll(frame, DeliveryMethod.Unreliable);
         }
 
         private void Process(TransportPeer peer, byte[] bytes)
@@ -987,6 +846,7 @@ namespace ULTRAKILL.Bloodlink.Networking
             try
             {
                 var message = NetworkMessage.Decode(bytes);
+                if (!WorldEpochPolicy.Accept(message.Type, message.WorldEpoch, worldEpoch)) return;
                 if (isHost) ProcessHost(peer, message);
                 else ProcessClient(peer, message);
             }
@@ -1006,6 +866,12 @@ namespace ULTRAKILL.Bloodlink.Networking
                 if (sessionTokenByPlayer.ContainsKey(senderId)) return;
                 pendingPlayerHandshakes.Remove(peer);
                 var hello = SessionHandshakeCodec.DecodeHello(message.Payload);
+                if (kickedSessionTokens.Contains(hello.SessionToken))
+                {
+                    Send(peer, MessageType.Kicked, Array.Empty<byte>(), DeliveryMethod.ReliableOrdered);
+                    pendingKicks[peer] = networkTimeSeconds + 0.5f;
+                    return;
+                }
                 var name = SanitizeName(hello.PlayerName, "Player " + senderId);
                 RemoveExpiredReconnectReservations();
                 ReconnectReservation reservation;
@@ -1024,7 +890,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                 {
                     reconnectReservations.Store(hello.SessionToken, reservation.PlayerId, reservation.PlayerName,
                         reservation.Snapshot, networkTimeSeconds + ReconnectReservationSeconds);
-                    if (peer.LitePeer != null) peer.LitePeer.Disconnect();
+                    peer.Disconnect();
                     return;
                 }
                 if (hasReservation)
@@ -1032,8 +898,6 @@ namespace ULTRAKILL.Bloodlink.Networking
                     playerIds.Remove(peer);
                     playerNames.Remove(senderId);
                     players.Remove(senderId);
-                    authorizedWeaponUnlocks.Remove(senderId);
-                authoritativeWeaponInventoryInitialized.Remove(senderId);
                     authoritativeVitalsInitialized.Remove(senderId);
                     lastSnapshotTickByPlayer.Remove(senderId);
                     senderId = reservation.PlayerId;
@@ -1044,18 +908,19 @@ namespace ULTRAKILL.Bloodlink.Networking
                     restored.PlayerName = name;
                     players[senderId] = restored;
                     authoritativeVitalsInitialized.Add(senderId);
-                    authoritativeWeaponInventoryInitialized.Add(senderId);
                 }
                 else
                 {
                     playerNames[senderId] = name;
                     players[senderId] = new PlayerSnapshot { PlayerId = senderId, PlayerName = name };
                     authoritativeVitalsInitialized.Remove(senderId);
-                    authoritativeWeaponInventoryInitialized.Remove(senderId);
                 }
                 sessionTokenByPlayer[senderId] = hello.SessionToken;
                 Send(peer, MessageType.Welcome, EncodeWelcome(senderId, maxPlayers), DeliveryMethod.ReliableOrdered);
                 foreach (var player in players.Values) Send(peer, MessageType.PlayerSnapshot, player.Encode(), DeliveryMethod.ReliableOrdered);
+                // Their own machine takes the health the host kept, and everybody
+                // else stops ignoring this seat, which has just been left.
+                if (hasReservation) BroadcastPlayerLifecycle(players[senderId]);
                 PlayerJoined?.Invoke(players[senderId]);
                 SetStatus(hasReservation ? name + " reconnected as player " + senderId + "." : name + " connected.");
             }
@@ -1068,21 +933,23 @@ namespace ULTRAKILL.Bloodlink.Networking
                 receivedSnapshotsWindow++;
                 snapshot.PlayerId = senderId;
                 snapshot.PlayerName = playerNames.ContainsKey(senderId) ? playerNames[senderId] : "Player " + senderId;
-                snapshot.Health = (ushort)Math.Min(snapshot.Health, MaximumPlayerHealth);
                 PlayerSnapshot previous;
                 var hadPrevious = players.TryGetValue(senderId, out previous);
                 if (authoritativeVitalsInitialized.Contains(senderId) && hadPrevious)
                 {
                     snapshot.Health = previous.Health;
                     snapshot.MovementFlags = (byte)((snapshot.MovementFlags & ~4) | (previous.MovementFlags & 4));
+                    // A hit still under way when they changed body cannot leave the
+                    // 4-S body running with a dead player behind it.
+                    if ((snapshot.MovementFlags & PlayerMovementFlags.Platformer) != 0 && (snapshot.MovementFlags & 4) != 0)
+                    { snapshot.MovementFlags = (byte)(snapshot.MovementFlags & ~4); snapshot.Health = MaximumPlayerHealth; }
                 }
                 else
                 {
+                    snapshot.Health = (ushort)Math.Min(snapshot.Health, MaximumPlayerHealth);
                     authoritativeVitalsInitialized.Add(senderId);
                 }
-                var weaponInventoryInitialized = authoritativeWeaponInventoryInitialized.Contains(senderId);
-                ApplyWeaponInventoryAuthority(senderId, snapshot, previous, weaponInventoryInitialized);
-                authoritativeWeaponInventoryInitialized.Add(senderId);
+                ApplyEquippedWeapon(snapshot, previous);
                 var lifecycleChanged = hadPrevious && HasLifecycleChange(previous, snapshot);
                 if (hadPrevious) ApplyMovementAuthority(snapshot, previous, senderId);
                 lastAcceptedMovementAt[senderId] = networkTimeSeconds;
@@ -1091,7 +958,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                 if (lifecycleChanged) BroadcastPlayerLifecycle(snapshot);
                 // Echo the accepted authoritative state to the sending client for
                 // prediction reconciliation as well as relaying it to other players.
-                BroadcastSnapshot(snapshot, null);
+                BroadcastSnapshot(snapshot);
             }
             else if (message.Type == MessageType.Ping)
             {
@@ -1108,6 +975,7 @@ namespace ULTRAKILL.Bloodlink.Networking
             if (peer != hostPeer) return;
             if (message.Type == MessageType.Welcome)
             {
+                SetWorldEpoch(message.WorldEpoch);
                 using (var stream = new MemoryStream(message.Payload, false))
                 using (var reader = new BinaryReader(stream))
                 {
@@ -1118,20 +986,24 @@ namespace ULTRAKILL.Bloodlink.Networking
                 players.Clear();
                 playerSnapshotHistory.Clear();
                 lastSnapshotTickByPlayer.Clear();
-                snapshotFreshness.Clear();
+                snapshotFreshness.Clear(); departedAt.Clear();
                 lock (predictionLock) predictedLocalPositionsByTick.Clear();
                 latestLifecycleByPlayer.Clear();
                 authoritativeVitalsInitialized.Clear();
                 IsConnected = true;
                 clientEverWelcomed = true;
-                reconnectAttempts = 0;
-                reconnectDelayTimer = 0f;
                 connectAttemptPending = false;
                 SetStatus("Connected as player " + localPlayerId);
             }
             else if (message.Type == MessageType.PlayerSnapshot)
             {
                 var snapshot = PlayerSnapshot.Decode(message.Payload);
+                // Unreliable snapshots can still arrive after the reliable goodbye.
+                if (departedAt.TryGetValue(snapshot.PlayerId, out var leftAt))
+                {
+                    if (networkTimeSeconds - leftAt < DepartedSnapshotSeconds) return;
+                    departedAt.Remove(snapshot.PlayerId);
+                }
                 if (!ObserveSnapshot(snapshot.PlayerId, snapshot.Tick)) return;
                 snapshotFreshness.Record(snapshot.PlayerId, networkTimeSeconds);
                 receivedSnapshotsWindow++;
@@ -1149,10 +1021,11 @@ namespace ULTRAKILL.Bloodlink.Networking
                             if (IsFinite(correction) && correction.sqrMagnitude > 0.0001f &&
                                 correction.sqrMagnitude <= MaximumLocalPositionCorrection * MaximumLocalPositionCorrection)
                                 LocalPositionReconciled?.Invoke(snapshot, correction);
-                            var acknowledgedTicks = new List<uint>();
+                            var acknowledgedTicks = acknowledgedPredictionTicks; acknowledgedTicks.Clear();
                             foreach (var savedTick in predictedLocalPositionsByTick.Keys)
                                 if (unchecked((int)(snapshot.Tick - savedTick)) >= 0) acknowledgedTicks.Add(savedTick);
                             foreach (var acknowledgedTick in acknowledgedTicks) predictedLocalPositionsByTick.Remove(acknowledgedTick);
+                            acknowledgedTicks.Clear();
                         }
                     }
                 }
@@ -1173,8 +1046,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                 playerSnapshotHistory.Remove(id);
                 lastAcceptedMovementAt.Remove(id);
                 respawnMovementGraceUntil.Remove(id);
-                authorizedWeaponUnlocks.Remove(id);
-                authoritativeWeaponInventoryInitialized.Remove(id);
+                departedAt[id] = networkTimeSeconds;
                 if (players.Remove(id)) PlayerLeft?.Invoke(id);
             }
             else if (message.Type == MessageType.PlayerLifecycle)
@@ -1184,6 +1056,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                 if (latestLifecycleByPlayer.TryGetValue(update.PlayerId, out previousLifecycle) &&
                     !SnapshotTickPolicy.IsNewer(update.SnapshotTick, previousLifecycle.SnapshotTick)) return;
                 latestLifecycleByPlayer[update.PlayerId] = update;
+                departedAt.Remove(update.PlayerId); // came back to the same seat
                 if (!update.IsDead && previousLifecycle != null && previousLifecycle.IsDead && update.PlayerId == localPlayerId)
                 {
                     lock (predictionLock) predictedLocalPositionsByTick.Clear();
@@ -1194,12 +1067,14 @@ namespace ULTRAKILL.Bloodlink.Networking
                     player.Health = update.Health;
                     player.MovementFlags = update.IsDead ? (byte)(player.MovementFlags | 4) : (byte)(player.MovementFlags & ~4);
                 }
-                else
+                else if (update.PlayerId == localPlayerId)
                 {
+                    // Anyone else enters the roster with the first snapshot, which
+                    // brings the name and place; this state is applied to it then.
                     players[update.PlayerId] = new PlayerSnapshot
                     {
                         PlayerId = update.PlayerId,
-                        PlayerName = update.PlayerId == localPlayerId ? localPlayerName : "Player " + update.PlayerId,
+                        PlayerName = localPlayerName,
                         Health = update.Health,
                         MovementFlags = update.IsDead ? (byte)4 : (byte)0
                     };
@@ -1216,18 +1091,15 @@ namespace ULTRAKILL.Bloodlink.Networking
             }
         }
 
-        private void BroadcastSnapshot(PlayerSnapshot snapshot, TransportPeer except)
+        private void BroadcastSnapshot(PlayerSnapshot snapshot)
         {
-            if (!relayTransportActive && manager == null) return;
+            if (steamTransport == null) return;
             var frame = Frame(MessageType.PlayerSnapshot, snapshot.Encode());
-            var recipientCount = Math.Max(0, ConnectedPeerCount - (except == null ? 0 : 1));
-            CountSent(frame.Length, recipientCount);
-            if (relayTransportActive) relayTransport.SendToAll(frame, DeliveryMethod.Sequenced);
-            else if (except == null) manager.SendToAll(frame, DeliveryMethod.Sequenced);
-            else manager.SendToAll(frame, DeliveryMethod.Sequenced, except.LitePeer);
+            CountSent(frame.Length, ConnectedPeerCount);
+            steamTransport.SendToAll(frame, DeliveryMethod.Sequenced);
         }
 
-        private void BroadcastPlayerLifecycle(PlayerSnapshot snapshot)
+        private void BroadcastPlayerLifecycle(PlayerSnapshot snapshot, PlayerVitalsCause cause = PlayerVitalsCause.Sync, uint blast = 0)
         {
             uint previousTick;
             var eventTick = snapshot.Tick;
@@ -1237,7 +1109,7 @@ namespace ULTRAKILL.Bloodlink.Networking
             if (eventTick == 0) eventTick = 1;
             lifecycleEventTickByPlayer[snapshot.PlayerId] = eventTick;
             BroadcastReliable(MessageType.PlayerLifecycle,
-                PlayerLifecycleCodec.Encode(snapshot.PlayerId, snapshot.Health, (snapshot.MovementFlags & 4) != 0, eventTick));
+                PlayerLifecycleCodec.Encode(snapshot.PlayerId, snapshot.Health, (snapshot.MovementFlags & 4) != 0, eventTick, cause, blast));
         }
 
         private void ApplyMovementAuthority(PlayerSnapshot snapshot, PlayerSnapshot previous, uint playerId)
@@ -1251,10 +1123,13 @@ namespace ULTRAKILL.Bloodlink.Networking
             float lastAcceptedAt;
             if (snapshot == null || previous == null || !lastAcceptedMovementAt.TryGetValue(playerId, out lastAcceptedAt)) return;
             var elapsed = Mathf.Clamp(networkTimeSeconds - lastAcceptedAt, 1f / 60f, 0.25f);
+            // Falling into a pit puts this body back at the checkpoint at once.
+            if ((snapshot.MovementFlags & previous.MovementFlags & PlayerMovementFlags.Platformer) != 0) return;
             var displacement = snapshot.Position - previous.Position;
             var maximumDistance = PlayerMovementPositionTolerance + MaximumPlayerMovementSpeed * elapsed;
             if (displacement.sqrMagnitude > maximumDistance * maximumDistance)
             {
+                if (Levels.NativeTraversalAuthority.IsAuthoredWarp(previous.Position, snapshot.Position, maximumDistance)) return;
                 snapshot.Position = previous.Position + displacement.normalized * maximumDistance;
                 snapshot.Velocity = displacement.normalized * Mathf.Min(MaximumPlayerMovementSpeed, maximumDistance / elapsed);
             }
@@ -1271,41 +1146,19 @@ namespace ULTRAKILL.Bloodlink.Networking
                 !float.IsNaN(value.z) && !float.IsInfinity(value.z);
         }
 
-        private void ApplyWeaponInventoryAuthority(uint playerId, PlayerSnapshot snapshot, PlayerSnapshot previous, bool hadPrevious)
+        // Shops, forced loadouts and pickups change what a player carries at any
+        // moment on that player's own machine, so the inventory is theirs to
+        // report. An equipped weapon missing from it is a torn report: keep the
+        // last accepted weapon instead of drawing one nobody holds.
+        private static void ApplyEquippedWeapon(PlayerSnapshot snapshot, PlayerSnapshot previous)
         {
-            if (snapshot == null) return;
-
-            if (hadPrevious && previous != null)
-            {
-                // Keep each player's accepted inventory independent. New bits must
-                // have been authorized by a reachable campaign pickup.
-                var previousMask = previous.WeaponInventoryMask;
-                ulong allowedMask;
-                authorizedWeaponUnlocks.TryGetValue(playerId, out allowedMask);
-                var acceptedAdditions = (snapshot.WeaponInventoryMask & ~previousMask) & allowedMask;
-                snapshot.WeaponInventoryMask = previousMask | acceptedAdditions;
-                authorizedWeaponUnlocks[playerId] = allowedMask & ~snapshot.WeaponInventoryMask;
-            }
-
             if (snapshot.WeaponSlot == 0 || WeaponInventoryPolicy.IsUnlocked(
                     snapshot.WeaponInventoryMask, snapshot.WeaponSlot, snapshot.WeaponVariation))
                 return;
-
-            // A player may only report an equipped weapon that exists in their own
-            // accepted inventory. Fall back to that player's last accepted weapon;
-            // on the first frame, use the unarmed state.
-            if (hadPrevious && previous != null)
-            {
-                snapshot.WeaponSlot = previous.WeaponSlot;
-                snapshot.WeaponVariation = previous.WeaponVariation;
-                snapshot.WeaponName = previous.WeaponName;
-            }
-            else
-            {
-                snapshot.WeaponSlot = 0;
-                snapshot.WeaponVariation = 0;
-                snapshot.WeaponName = string.Empty;
-            }
+            snapshot.WeaponSlot = previous != null ? previous.WeaponSlot : (byte)0;
+            snapshot.WeaponVariation = previous != null ? previous.WeaponVariation : (byte)0;
+            snapshot.WeaponAlternate = previous != null && previous.WeaponAlternate;
+            snapshot.WeaponName = previous != null ? previous.WeaponName : string.Empty;
         }
 
         private void RecordPlayerSnapshot(uint playerId, PlayerSnapshot snapshot)
@@ -1327,12 +1180,31 @@ namespace ULTRAKILL.Bloodlink.Networking
             playerSnapshotHistory.Remove(playerId);
         }
 
-        public bool SetAuthoritativePlayerVitals(uint playerId, ushort health, bool isDead)
+        // A validated authored traversal (portal or scripted TeleportPlayer)
+        // replaces the host's clamped guess with the exact result executed by
+        // the client. The following snapshots remain protected by the normal
+        // reposition grace so they are not reprojected through the old room.
+        internal void ApplyAuthorizedTraversal(uint playerId, Vector3 position, Quaternion rotation, Vector3 velocity)
+        {
+            if (!IsHost || playerId == 0 || !players.TryGetValue(playerId, out var player) || player == null) return;
+            player.Position = position;
+            player.Rotation = rotation;
+            player.ViewRotation = rotation;
+            player.Velocity = IsFinite(velocity) ? velocity : Vector3.zero;
+            lastAcceptedMovementAt[playerId] = networkTimeSeconds;
+            respawnMovementGraceUntil[playerId] = networkTimeSeconds + 1f;
+            playerSnapshotHistory.Remove(playerId);
+        }
+
+        public bool SetAuthoritativePlayerVitals(uint playerId, ushort health, bool isDead,
+            PlayerVitalsCause cause = PlayerVitalsCause.Sync, bool allowOverheal = false, uint blast = 0)
         {
             if (!IsHost || playerId == 0 || health > 200) return false;
-            health = Math.Min(health, MaximumPlayerHealth);
             PlayerSnapshot player;
             if (!players.TryGetValue(playerId, out player) || player == null) return false;
+            // Losing 30 of the 200 health of a red orb leaves 170, not the ordinary 100.
+            health = (ushort)PlayerVitalsPolicy.Commit(player.Health, health, MaximumPlayerHealth, allowOverheal);
+            if (health < player.Health && Core.BloodlinkPlugin.Instance != null && Core.BloodlinkPlugin.Instance.HasSlashGod(playerId)) return false;
             var previousDead = (player.MovementFlags & 4) != 0;
             if (player.Health == health && previousDead == isDead) return false;
             if (previousDead && !isDead)
@@ -1344,9 +1216,11 @@ namespace ULTRAKILL.Bloodlink.Networking
             player.Health = health;
             player.MovementFlags = isDead ? (byte)(player.MovementFlags | 4) : (byte)(player.MovementFlags & ~4);
             authoritativeVitalsInitialized.Add(playerId);
-            BroadcastPlayerLifecycle(player);
+            BroadcastPlayerLifecycle(player, cause, blast);
             return true;
         }
+
+        internal void ReviveReservedSeats(bool everyone) => reconnectReservations.Revive(MaximumPlayerHealth, everyone);
 
         private static bool HasLifecycleChange(PlayerSnapshot previous, PlayerSnapshot current)
         {
@@ -1358,30 +1232,40 @@ namespace ULTRAKILL.Bloodlink.Networking
             lock (sequenceLock) return sequence++;
         }
 
+        private ushort worldEpoch;
+        public ushort WorldEpoch => worldEpoch;
+        internal void SetWorldEpoch(ushort epoch)
+        {
+            lock (snapshotPumpLock)
+            {
+                worldEpoch = epoch;
+                latestLifecycleByPlayer.Clear(); lifecycleEventTickByPlayer.Clear();
+                lastSnapshotTickByPlayer.Clear(); snapshotFreshness.Clear(); playerSnapshotHistory.Clear();
+                lastAcceptedMovementAt.Clear();
+                System.Threading.Interlocked.Exchange(ref latestLocalSnapshot, null);
+                lock (predictionLock) predictedLocalPositionsByTick.Clear();
+            }
+        }
         private byte[] Frame(MessageType type, byte[] payload)
         {
-            return new NetworkMessage(type, NextSequence(), payload).Encode();
+            return new NetworkMessage(type, NextSequence(), payload, worldEpoch).Encode();
         }
 
-        private void Send(TransportPeer peer, MessageType type, byte[] payload, DeliveryMethod delivery)
+        private bool Send(TransportPeer peer, MessageType type, byte[] payload, DeliveryMethod delivery)
         {
-            if (peer == null) return;
+            if (peer == null) return false;
             try
             {
                 var frame = Frame(type, payload);
                 var combat = delivery == DeliveryMethod.ReliableOrdered && IsCombatMessage(type);
-                if (peer.LitePeer != null) peer.LitePeer.Send(frame, combat ? DeliveryMethod.ReliableUnordered : delivery);
-                else if (relayTransport != null) relayTransport.Send(peer.RelayPeerId, frame, combat ? DeliveryMethod.ReliableUnordered : delivery);
+                if (steamTransport == null || !steamTransport.Send(peer.SteamPeerId, frame, combat ? DeliveryMethod.ReliableUnordered : delivery)) return false;
                 CountSent(frame.Length, 1);
-                if (!relayTransportActive && IsImmediateMessage(type)) manager?.TriggerUpdate();
+                return true;
             }
-            catch (Exception ex) { LastError = "Send failed: " + ex.Message; }
+            catch (Exception ex) { LastError = "Send failed: " + ex.Message; return false; }
         }
 
         private static bool IsCombatMessage(MessageType type) => type == MessageType.DamageRequest || type == MessageType.EnemyDamageState || type == MessageType.WeaponFire;
-        private static bool IsImmediateMessage(MessageType type) => IsCombatMessage(type) || type == MessageType.DoorRequest ||
-            type == MessageType.DoorState || type == MessageType.CheckpointEvent || type == MessageType.PlayerLifecycle;
-
         private void UpdateDiagnostics(float deltaTime)
         {
             lock (diagnosticsLock)
@@ -1439,6 +1323,7 @@ namespace ULTRAKILL.Bloodlink.Networking
 
         private void ResetDiagnostics()
         {
+            worldEpoch = 0;
             lastSnapshotTickByPlayer.Clear();
             latestLifecycleByPlayer.Clear();
             lifecycleEventTickByPlayer.Clear();
@@ -1452,35 +1337,6 @@ namespace ULTRAKILL.Bloodlink.Networking
             diagnosticsAccumulator = 0f;
         }
 
-        private byte[] EncodeLobbyInfo()
-        {
-            using (var stream = new MemoryStream())
-            using (var writer = new BinaryWriter(stream))
-            {
-                WriteShortString(writer, LobbyName, 40);
-                WriteShortString(writer, localPlayerName, 24);
-                writer.Write((byte)players.Count);
-                writer.Write((byte)maxPlayers);
-                writer.Write(requiresPassword);
-                return stream.ToArray();
-            }
-        }
-
-        private static DiscoveredLobby DecodeLobbyInfo(System.Net.IPEndPoint endpoint, byte[] payload)
-        {
-            using (var stream = new MemoryStream(payload, false))
-            using (var reader = new BinaryReader(stream))
-            {
-                var name = ReadShortString(reader, 40);
-                var host = ReadShortString(reader, 24);
-                var count = reader.ReadByte();
-                var maximum = reader.ReadByte();
-                var requiresPassword = reader.ReadBoolean();
-                if (stream.Position != stream.Length || maximum < 2 || maximum > 4 || count > maximum) throw new InvalidDataException("Invalid LAN room metadata.");
-                return new DiscoveredLobby { Name = name, HostName = host, PlayerCount = count, MaxPlayers = maximum, RequiresPassword = requiresPassword, Address = endpoint.Address.ToString(), Port = endpoint.Port, LastSeenUtc = DateTime.UtcNow };
-            }
-        }
-
         private static string BuildConnectionKey(string password)
         {
             if (string.IsNullOrEmpty(password)) return DefaultConnectionKey;
@@ -1491,21 +1347,6 @@ namespace ULTRAKILL.Bloodlink.Networking
                 foreach (var value in digest) builder.Append(value.ToString("x2"));
                 return builder.ToString();
             }
-        }
-
-        private static void WriteShortString(BinaryWriter writer, string value, int maximumBytes)
-        {
-            var bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
-            if (bytes.Length > maximumBytes) Array.Resize(ref bytes, maximumBytes);
-            writer.Write((byte)bytes.Length);
-            writer.Write(bytes);
-        }
-
-        private static string ReadShortString(BinaryReader reader, int maximumBytes)
-        {
-            var length = reader.ReadByte();
-            if (length > maximumBytes) throw new InvalidDataException("LAN metadata string is too long.");
-            return Encoding.UTF8.GetString(reader.ReadBytes(length));
         }
 
         private static byte[] EncodeWelcome(uint id, int playerLimit)
@@ -1538,15 +1379,21 @@ namespace ULTRAKILL.Bloodlink.Networking
         {
             if (string.IsNullOrWhiteSpace(value)) value = fallback;
             value = value.Trim();
-            return value.Length > 24 ? value.Substring(0, 24) : value;
+            // Never through the middle of an emoji, nor with half of one inside:
+            // the handshake refuses broken text and the player could not join.
+            var clean = new StringBuilder(24);
+            for (var i = 0; i < value.Length; i++)
+            {
+                var pair = char.IsSurrogatePair(value, i);
+                if (!pair && (char.IsSurrogate(value[i]) || char.IsControl(value[i]))) continue;
+                if (clean.Length + (pair ? 2 : 1) > 24) break;
+                clean.Append(value[i]); if (pair) clean.Append(value[++i]);
+            }
+            var name = clean.ToString().Trim();
+            return name.Length != 0 ? name : fallback;
         }
 
         private void SetStatus(string status) { StatusChanged?.Invoke(status); }
-
-        public void OnPeerConnected(LiteNetPeer peer)
-        {
-            EnqueueNetworkEvent(() => HandlePeerConnected(GetLitePeer(peer)));
-        }
 
         private void HandlePeerConnected(TransportPeer peer)
         {
@@ -1554,14 +1401,14 @@ namespace ULTRAKILL.Bloodlink.Networking
             {
                 if (ConnectedPeerCount > maxPlayers - 1 && !reconnectReservations.HasLiveReservation(networkTimeSeconds))
                 {
-                    if (peer.LitePeer != null) peer.LitePeer.Disconnect();
+                    peer.Disconnect();
                     return;
                 }
                 var id = nextPlayerId++;
                 playerIds[peer] = id;
                 pendingPlayerHandshakes[peer] = networkTimeSeconds;
                 playerNames[id] = "Player " + id;
-                players[id] = new PlayerSnapshot { PlayerId = id, PlayerName = playerNames[id] };
+                // Publish the roster entry only after Hello is validated.
                 SetStatus("Peer connected from " + peer.Address + ". Waiting for player handshake.");
             }
             else
@@ -1573,27 +1420,19 @@ namespace ULTRAKILL.Bloodlink.Networking
             }
         }
 
-        public void OnPeerDisconnected(LiteNetPeer peer, DisconnectInfo disconnectInfo)
+        private void HandlePeerDisconnected(TransportPeer peer, DisconnectCause cause)
         {
-            EnqueueNetworkEvent(() => HandlePeerDisconnected(GetLitePeer(peer), disconnectInfo.Reason.ToString()));
-        }
-
-        private void HandlePeerDisconnected(TransportPeer peer, string disconnectReason)
-        {
+            var kicked = pendingKicks.Remove(peer);
             pendingPlayerHandshakes.Remove(peer);
             if (isHost)
             {
                 uint id;
                 if (playerIds.TryGetValue(peer, out id))
                 {
-                    string token;
-                    PlayerSnapshot disconnectedSnapshot;
-                    if (sessionTokenByPlayer.TryGetValue(id, out token) && players.TryGetValue(id, out disconnectedSnapshot))
-                    {
-                        var reservedName = playerNames.ContainsKey(id) ? playerNames[id] : disconnectedSnapshot.PlayerName;
-                        reconnectReservations.Store(token, id, reservedName, disconnectedSnapshot,
-                            networkTimeSeconds + ReconnectReservationSeconds);
-                    }
+                    string token; PlayerSnapshot last;
+                    if (cause == DisconnectCause.Lost && !kicked && sessionTokenByPlayer.TryGetValue(id, out token) && players.TryGetValue(id, out last))
+                        reconnectReservations.Store(token, id, last.PlayerName, last, networkTimeSeconds + ReconnectReservationSeconds);
+                    else ForgetSeat(id);
                     sessionTokenByPlayer.Remove(id);
                     playerIds.Remove(peer);
                     playerNames.Remove(id);
@@ -1605,27 +1444,18 @@ namespace ULTRAKILL.Bloodlink.Networking
                     var payload = BitConverter.GetBytes(id);
                     var frame = Frame(MessageType.PlayerLeft, payload);
                     CountSent(frame.Length, ConnectedPeerCount);
-                    if (relayTransportActive) relayTransport.SendToAll(frame, DeliveryMethod.ReliableOrdered);
-                    else manager.SendToAll(frame, DeliveryMethod.ReliableOrdered);
+                    steamTransport.SendToAll(frame, DeliveryMethod.ReliableOrdered);
                     PlayerLeft?.Invoke(id);
                 }
                 lastLatencyByPeer.Remove(peer);
             }
             else if (peer == hostPeer || (hostPeer == null && connectAttemptPending))
             {
-                IsConnected = false;
-                hostPeer = null;
-                connectAttemptPending = false;
-                if (clientEverWelcomed)
-                {
-                    ClearDisconnectedRemotePlayers();
-                    ScheduleReconnect("Disconnected from host: " + disconnectReason);
-                }
-                else
-                    SetStatus("Disconnected from host: " + disconnectReason);
+                LoseSession(cause == DisconnectCause.Closed ? "The host closed the room." : cause == DisconnectCause.Removed ?
+                    "The host removed you from the room." : "The connection to the host dropped.", cause == DisconnectCause.Lost);
+                return;
             }
-            if (peer.LitePeer != null) litePeerMap.Remove(peer.LitePeer);
-            else relayPeerMap.Remove(peer.RelayPeerId);
+            steamPeerMap.Remove(peer.SteamPeerId);
         }
 
         private void RemoveExpiredPlayerHandshakes()
@@ -1647,7 +1477,7 @@ namespace ULTRAKILL.Bloodlink.Networking
                     players.Remove(playerId);
                 }
                 SetStatus("Player handshake timed out for " + peer.Address + ". Check the connection and try again.");
-                try { if (peer.LitePeer != null) peer.LitePeer.Disconnect(); }
+                try { peer.Disconnect(); }
                 catch (Exception ex) { LastError = "Could not disconnect an unresponsive peer: " + ex.Message; }
             }
             expiredHandshakePeers.Clear();
@@ -1667,48 +1497,10 @@ namespace ULTRAKILL.Bloodlink.Networking
                 snapshotFreshness.Remove(playerId);
                 playerSnapshotHistory.Remove(playerId);
                 lastAcceptedMovementAt.Remove(playerId);
-                authorizedWeaponUnlocks.Remove(playerId);
-                authoritativeWeaponInventoryInitialized.Remove(playerId);
                 authoritativeVitalsInitialized.Remove(playerId);
                 PlayerLeft?.Invoke(playerId);
             }
             disconnectedRemotePlayerIds.Clear();
-        }
-
-        public void OnNetworkReceive(LiteNetPeer peer, NetPacketReader reader, DeliveryMethod deliveryMethod)
-        {
-            byte[] bytes;
-            try { bytes = reader.GetRemainingBytes(); }
-            finally { reader.Recycle(); }
-            var discardable = deliveryMethod == DeliveryMethod.Unreliable || deliveryMethod == DeliveryMethod.Sequenced;
-            var queued = EnqueueNetworkEvent(() =>
-            {
-                CountReceived(bytes.Length);
-                Process(GetLitePeer(peer), bytes);
-            }, discardable, bytes.Length);
-            if (!queued && !discardable)
-            {
-                LastError = "Reliable network backlog exceeded its memory limit; disconnected peer " + peer.Address + ".";
-                peer.Disconnect();
-            }
-        }
-
-        public void OnConnectionRequest(LiteConnectionRequest request)
-        {
-            if (isHost && manager != null &&
-                (manager.ConnectedPeersCount < maxPlayers - 1 || reconnectReservations.HasLiveReservation(networkTimeSeconds)))
-                request.AcceptIfKey(connectionKey);
-            else request.Reject();
-        }
-
-        public void OnNetworkError(System.Net.IPEndPoint endPoint, System.Net.Sockets.SocketError socketError)
-        {
-            EnqueueNetworkEvent(() => LastError = "Network error " + socketError + " at " + endPoint);
-        }
-
-        public void OnNetworkLatencyUpdate(LiteNetPeer peer, int latency)
-        {
-            EnqueueNetworkEvent(() => HandleNetworkLatencyUpdate(GetLitePeer(peer), latency), true);
         }
 
         private void HandleNetworkLatencyUpdate(TransportPeer peer, int latency)
@@ -1723,54 +1515,14 @@ namespace ULTRAKILL.Bloodlink.Networking
             lastLatencyByPeer[peer] = latency;
         }
 
-        public void OnNetworkReceiveUnconnected(System.Net.IPEndPoint remoteEndPoint, NetPacketReader reader, UnconnectedMessageType messageType)
+        private bool EnqueueNetworkEvent(Action callback, int payloadBytes = 0, TransportPeer peer = null, byte[] packet = null)
         {
-            byte[] bytes;
-            try { bytes = reader.GetRemainingBytes(); }
-            finally { reader.Recycle(); }
-            EnqueueNetworkEvent(() => ProcessUnconnected(remoteEndPoint, bytes), true, bytes.Length);
-        }
-
-        private void ProcessUnconnected(System.Net.IPEndPoint remoteEndPoint, byte[] bytes)
-        {
-            try
-            {
-                CountReceived(bytes.Length);
-                var message = NetworkMessage.Decode(bytes);
-                if (message.Type == MessageType.DiscoveryRequest && isHost && IsPublic)
-                {
-                    var response = new NetworkMessage(MessageType.DiscoveryResponse, NextSequence(), EncodeLobbyInfo()).Encode();
-                    CountSent(response.Length, 1);
-                    manager.SendUnconnectedMessage(response, remoteEndPoint);
-                }
-                else if (message.Type == MessageType.DiscoveryResponse && !isHost)
-                {
-                    var lobby = DecodeLobbyInfo(remoteEndPoint, message.Payload);
-                    var existing = discoveredLobbies.Find(l => l.Address == lobby.Address && l.Port == lobby.Port);
-                    if (existing == null) discoveredLobbies.Add(lobby);
-                    else
-                    {
-                        existing.Name = lobby.Name;
-                        existing.HostName = lobby.HostName;
-                        existing.PlayerCount = lobby.PlayerCount;
-                        existing.MaxPlayers = lobby.MaxPlayers;
-                        existing.RequiresPassword = lobby.RequiresPassword;
-                        existing.LastSeenUtc = lobby.LastSeenUtc;
-                    }
-                }
-            }
-            catch (Exception ex) { LastError = "Invalid LAN discovery packet: " + ex.Message; }
-        }
-
-        private bool EnqueueNetworkEvent(Action callback, bool dropWhenBacklogged = false, int payloadBytes = 0)
-        {
-            if (callback == null || payloadBytes < 0 || payloadBytes > MaximumPendingNetworkBytes) return false;
+            if (callback == null && packet == null || payloadBytes < 0 || payloadBytes > MaximumPendingNetworkBytes) return false;
             lock (pendingNetworkEventsLock)
             {
-                if ((dropWhenBacklogged && pendingNetworkEvents.Count >= UnreliableBacklogLimit) ||
-                    pendingNetworkEvents.Count >= MaximumPendingNetworkEvents ||
+                if (pendingNetworkEvents.Count >= MaximumPendingNetworkEvents ||
                     pendingNetworkBytes > MaximumPendingNetworkBytes - payloadBytes) return false;
-                pendingNetworkEvents.Enqueue(new PendingNetworkEvent { Callback = callback, PayloadBytes = payloadBytes });
+                pendingNetworkEvents.Enqueue(new PendingNetworkEvent { Callback = callback, PayloadBytes = payloadBytes, Peer = peer, Packet = packet });
                 pendingNetworkBytes += payloadBytes;
                 return true;
             }
@@ -1779,8 +1531,16 @@ namespace ULTRAKILL.Bloodlink.Networking
         private void DrainPendingNetworkEvents()
         {
             var processed = 0;
-            while (processed < 2048)
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            // Preserve reliable FIFO events; spread bulk baselines over frames. A
+            // few slow events must not add up to a hitch, but a queue that grows has
+            // to be worked off: a full one costs the peer its connection.
+            int waiting; lock (pendingNetworkEventsLock) waiting = pendingNetworkEvents.Count;
+            int minimum = waiting > 64 ? 16 : 4; double budget = waiting > 1024 ? 6d : 3d;
+            while (processed < 512)
             {
+                if (processed >= minimum && (System.Diagnostics.Stopwatch.GetTimestamp() - started) *
+                    (1000d / System.Diagnostics.Stopwatch.Frequency) >= budget) break;
                 PendingNetworkEvent pending;
                 lock (pendingNetworkEventsLock)
                 {
@@ -1788,50 +1548,47 @@ namespace ULTRAKILL.Bloodlink.Networking
                     pending = pendingNetworkEvents.Dequeue();
                     pendingNetworkBytes -= pending.PayloadBytes;
                 }
-                try { pending.Callback(); }
+                try
+                {
+                    if (pending.Packet == null) pending.Callback();
+                    else { CountReceived(pending.Packet.Length); Process(pending.Peer, pending.Packet); }
+                }
                 catch (Exception ex) { LastError = "Network event processing failed: " + ex.Message; }
                 processed++;
             }
         }
 
-        public void OnPeerAddressChanged(LiteNetPeer peer, System.Net.IPEndPoint previousAddress) { }
-        public void OnMessageDelivered(LiteNetPeer peer, object userData) { }
+        public void Stop() { Stop(false); }
 
-        public void Stop()
+        private void Stop(bool keepSeat)
         {
-            reconnectEnabled = false;
+            lostSessionToken = null;
+            nextLatencySample = 0f;
+            pendingKicks.Clear();
+            kickedSessionTokens.Clear();
             respawnMovementGraceUntil.Clear();
             sceneSnapshotSyncReady = true;
             localSnapshotsDuringBarrier = false;
             clientEverWelcomed = false;
             connectAttemptPending = false;
-            reconnectAttempts = 0;
-            reconnectDelayTimer = 0f;
             lock (snapshotPumpLock)
             {
                 snapshotPumpEnabled = false;
-                if (snapshotPumpTimer != null) snapshotPumpTimer.Dispose();
-                snapshotPumpTimer = null;
                 System.Threading.Interlocked.Exchange(ref latestLocalSnapshot, null);
                 snapshotPumpHeartbeatElapsed = 0d;
                 snapshotTick = 0;
             }
-            if (relayTransport != null)
+            if (steamTransport != null)
             {
-                try { relayTransport.Dispose(); }
-                catch (Exception ex) { LastError = "Relay stop failed: " + ex.Message; }
-                relayTransport = null;
+                try { if (keepSeat) steamTransport.Abandon(); else steamTransport.Dispose(); }
+                catch (Exception ex) { LastError = "Steam stop failed: " + ex.Message; }
+                steamTransport = null;
             }
-            relayTransportActive = false;
-            relayJoinCode = null;
-            litePeerMap.Clear();
-            relayPeerMap.Clear();
-            if (manager != null)
-            {
-                try { manager.Stop(); }
-                catch (Exception ex) { LastError = "Stop failed: " + ex.Message; }
-                manager = null;
-            }
+            IsSteamSession = false;
+#if BLOODLINK_LOCAL_TEST
+            IsLocalTestSession = false;
+#endif
+            steamPeerMap.Clear();
             lock (pendingNetworkEventsLock)
             {
                 pendingNetworkEvents.Clear();
@@ -1840,10 +1597,7 @@ namespace ULTRAKILL.Bloodlink.Networking
             IsRunning = false;
             IsConnected = false;
             isHost = false;
-            isDiscovering = false;
             hostPeer = null;
-            clientAddress = null;
-            clientPort = 0;
             ListenPort = 0;
             localPlayerId = 1;
             nextPlayerId = 2;
@@ -1856,13 +1610,10 @@ namespace ULTRAKILL.Bloodlink.Networking
             reconnectReservations.Clear();
             players.Clear();
             playerSnapshotHistory.Clear();
-            authorizedWeaponUnlocks.Clear();
-            authoritativeWeaponInventoryInitialized.Clear();
             authoritativeVitalsInitialized.Clear();
             lastSnapshotTickByPlayer.Clear();
             lastAcceptedMovementAt.Clear();
             lock (predictionLock) predictedLocalPositionsByTick.Clear();
-            discoveredLobbies.Clear();
             ResetDiagnostics();
             clientSessionToken = null;
         }
@@ -1870,6 +1621,4 @@ namespace ULTRAKILL.Bloodlink.Networking
         public void Dispose() { Stop(); }
     }
 }
-
-
 

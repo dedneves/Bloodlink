@@ -8,6 +8,12 @@ namespace ULTRAKILL.Bloodlink.Networking
         private string sceneName;
         private string checkpointPath;
 
+        /// <summary>
+        /// Some checkpoints start marked as taken and are armed later by the level.
+        /// "Taken" then says nothing about this machine having made its room copies.
+        /// </summary>
+        public static bool MustStillRun(bool activated, bool ranHere) => activated && !ranHere;
+
         public void BeginScene(string loadedSceneName)
         {
             if (string.IsNullOrWhiteSpace(loadedSceneName)) throw new ArgumentException("Scene name is required.", nameof(loadedSceneName));

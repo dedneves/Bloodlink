@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using UnityEngine;
@@ -11,7 +11,7 @@ namespace ULTRAKILL.Bloodlink.Levels
     // retained when objects are reparented, collected, or their siblings disappear.
     internal static class SceneObjectIdentity
     {
-        private sealed class Entry { public Transform Transform; public string Scene; public string Path; }
+        private sealed class Entry { public Transform Transform; public string Scene; public string Path; public bool InitialActive; public uint TransformKey; }
         private static readonly Dictionary<int, Entry> byInstance = new Dictionary<int, Entry>();
         private static readonly Dictionary<string, Entry> byPath = new Dictionary<string, Entry>(StringComparer.Ordinal);
 
@@ -25,6 +25,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         internal static void PrimeScene(Scene scene)
         {
             if (!scene.IsValid() || !scene.isLoaded) return;
+            Core.SceneQuery.Invalidate();
             var removed = new List<int>();
             foreach (var pair in byInstance) if (pair.Value.Scene == scene.name || pair.Value.Transform == null) removed.Add(pair.Key);
             foreach (var id in removed)
@@ -34,36 +35,104 @@ namespace ULTRAKILL.Bloodlink.Levels
                 byInstance.Remove(id);
             }
             var roots = scene.GetRootGameObjects();
-            var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
+            var occurrences = Siblings(0);
+            string sceneName = scene.name;
             foreach (var root in roots)
             {
-                int ordinal; occurrences.TryGetValue(root.name, out ordinal);
-                occurrences[root.name] = ordinal + 1;
-                RegisterTree(root.transform, scene.name, StableHierarchyPath.EncodeSegment(root.name, ordinal));
+                string name = root.name;
+                int ordinal; occurrences.TryGetValue(name, out ordinal);
+                occurrences[name] = ordinal + 1;
+                RegisterTree(root.transform, sceneName, StableHierarchyPath.EncodeSegment(name, ordinal), 1);
+            }
+            foreach (var checkpoint in Core.SceneQuery.Find<CheckPoint>(true))
+                if (checkpoint != null && checkpoint.gameObject.scene == scene) RegisterCheckpointRooms(checkpoint, false);
+            FraudTvPassage.Prime(scene);
+        }
+
+        internal static void RegisterCheckpointRooms(CheckPoint checkpoint) => RegisterCheckpointRooms(checkpoint, true);
+        private static void RegisterCheckpointRooms(CheckPoint checkpoint, bool forgetDestroyed)
+        {
+            if (checkpoint == null || checkpoint.defaultRooms == null || checkpoint.newRooms == null) return;
+            if (forgetDestroyed) ForgetDestroyed();
+            for (var i = 0; i < Math.Min(checkpoint.defaultRooms.Count, checkpoint.newRooms.Count); i++)
+            {
+                var template = checkpoint.defaultRooms[i]; var live = checkpoint.newRooms[i];
+                if (template == null || live == null || template == live) continue;
+                string templatePath;
+                if (!TryBuildPath(template.transform, out templatePath)) continue;
+                string checkpointPath;
+                if (!TryBuildPath(checkpoint.transform, out checkpointPath)) continue;
+                // Virtual identity resolves through byPath, not Transform.Find.
+                // Preserve the distinction from the inactive authored template.
+                var checkpointKey = Enemies.EnemyIdentityKey.HashPath(checkpointPath);
+                RegisterTree(live.transform, live.scene.name, templatePath + "/" + StableHierarchyPath.EncodeCheckpointLiveSegment(checkpointKey, i), 0);
+            }
+            FraudTvPassage.RegisterCheckpointRooms(checkpoint);
+        }
+
+        private static void ForgetDestroyed()
+        {
+            // Repeated native resets destroy entire live trees. Do not retain
+            // every previous generation through these identity dictionaries.
+            var removed = new List<int>();
+            foreach (var pair in byInstance) if (pair.Value.Transform == null) removed.Add(pair.Key);
+            foreach (var id in removed)
+            {
+                var previous = byInstance[id];
+                var key = previous.Scene + "|" + previous.Path;
+                if (byPath.TryGetValue(key, out var current) && ReferenceEquals(current, previous)) byPath.Remove(key);
+                byInstance.Remove(id);
             }
         }
 
-        private static void RegisterTree(Transform target, string scene, string path)
+        // One name counter per depth, reused by every parent at that depth.
+        private static readonly List<Dictionary<string, int>> siblings = new List<Dictionary<string, int>>();
+        private static Dictionary<string, int> Siblings(int depth)
+        {
+            while (siblings.Count <= depth) siblings.Add(new Dictionary<string, int>(StringComparer.Ordinal));
+            siblings[depth].Clear();
+            return siblings[depth];
+        }
+
+        private static void RegisterTree(Transform target, string scene, string path, int depth)
         {
             Register(target, scene, path);
-            var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (var i = 0; i < target.childCount; i++)
+            int children = target.childCount;
+            if (children == 0) return;
+            var occurrences = Siblings(depth);
+            for (var i = 0; i < children; i++)
             {
                 var child = target.GetChild(i);
-                int ordinal; occurrences.TryGetValue(child.name, out ordinal);
-                occurrences[child.name] = ordinal + 1;
-                RegisterTree(child, scene, path + "/" + StableHierarchyPath.EncodeSegment(child.name, ordinal));
+                string name = child.name;
+                int ordinal; occurrences.TryGetValue(name, out ordinal);
+                occurrences[name] = ordinal + 1;
+                RegisterTree(child, scene, path + "/" + StableHierarchyPath.EncodeSegment(name, ordinal), depth + 1);
             }
         }
 
         private static void Register(Transform target, string scene, string path)
         {
-            var entry = new Entry { Transform = target, Scene = scene, Path = path };
+            if (byInstance.TryGetValue(target.GetInstanceID(), out var previous))
+            {
+                var key = previous.Scene + "|" + previous.Path;
+                if (byPath.TryGetValue(key, out var current) && ReferenceEquals(current, previous)) byPath.Remove(key);
+            }
+            var entry = new Entry { Transform = target, Scene = scene, Path = path,
+                InitialActive = previous != null && previous.Transform == target ? previous.InitialActive : target.gameObject.activeSelf };
             byInstance[target.GetInstanceID()] = entry;
             byPath[scene + "|" + path] = entry;
         }
 
         internal static void AssignPath(Transform target, string scene, string path) => Register(target, scene, path);
+
+        internal static void CollectActivationDifferences(List<Transform> targets)
+        {
+            targets.Clear();
+            var scene = SceneManager.GetActiveScene().name;
+            foreach (var entry in byInstance.Values)
+                if (entry.Scene == scene && entry.Transform != null && entry.Transform.gameObject.activeSelf != entry.InitialActive)
+                    targets.Add(entry.Transform);
+        }
 
         internal static bool HasPrimedIdentity(Transform target)
         {
@@ -72,17 +141,31 @@ namespace ULTRAKILL.Bloodlink.Levels
             return byInstance.TryGetValue(target.GetInstanceID(), out entry) && entry.Transform == target;
         }
 
+        internal static bool IsCheckpointBackup(Transform target)
+        {
+            // Native CheckPoint.Start keeps original rooms inactive as templates
+            // and runs cloned newRooms. A snapshot must never awaken a template.
+            for (var parent = target; parent != null; parent = parent.parent)
+            {
+                var zone = parent.GetComponent<GoreZone>();
+                if (zone != null && zone.checkpoint != null && zone.checkpoint.defaultRooms != null &&
+                    zone.checkpoint.defaultRooms.Contains(parent.gameObject)) return true;
+            }
+            return false;
+        }
+
+        private static readonly List<Component> ordinalScratch = new List<Component>();
         internal static bool TryBuild<T>(T component, out string sceneName, out string path, out byte componentIndex) where T : Component
         {
             sceneName = null; path = null; componentIndex = 0;
             if (component == null || !component.gameObject.scene.IsValid()) return false;
-            sceneName = component.gameObject.scene.name;
             if (!TryBuildPath(component.transform, out path)) return false;
             Entry identity;
-            if (byInstance.TryGetValue(component.transform.GetInstanceID(), out identity)) sceneName = identity.Scene;
+            sceneName = byInstance.TryGetValue(component.transform.GetInstanceID(), out identity) ? identity.Scene : component.gameObject.scene.name;
             // Callers typed as Component must not count unrelated/runtime components.
-            var components = component.GetComponents(component.GetType());
-            var found = Array.IndexOf(components, component);
+            component.GetComponents(component.GetType(), ordinalScratch);
+            var found = ordinalScratch.IndexOf(component);
+            ordinalScratch.Clear();
             if (found < 0 || found > byte.MaxValue) return false;
             componentIndex = (byte)found;
             return true;
@@ -96,19 +179,22 @@ namespace ULTRAKILL.Bloodlink.Levels
             if (byInstance.TryGetValue(target.GetInstanceID(), out known) && known.Transform == target)
             { path = known.Path; return true; }
             var segments = new Stack<string>();
-            for (var item = target; item != null; item = item.parent)
+            // Object.name allocates: read each ancestor's once.
+            for (Transform item = target, parent; item != null; item = parent)
             {
-                var ordinal = 0;
-                if (item.parent != null)
+                parent = item.parent;
+                var name = item.name; var ordinal = 0;
+                if (parent != null)
                 {
-                    for (var i = 0; i < item.GetSiblingIndex(); i++) if (item.parent.GetChild(i).name == item.name) ordinal++;
+                    for (int i = 0, before = item.GetSiblingIndex(); i < before; i++) if (parent.GetChild(i).name == name) ordinal++;
                 }
                 else
                 {
-                    foreach (var root in item.gameObject.scene.GetRootGameObjects())
-                    { if (root.transform == item) break; if (root.name == item.name) ordinal++; }
+                    foreach (var root in RootsOf(item.gameObject.scene))
+                    { if (root.transform == item) break; if (root.name == name) ordinal++; }
+                    rootScratch.Clear();
                 }
-                segments.Push(StableHierarchyPath.EncodeSegment(item.name, ordinal));
+                segments.Push(StableHierarchyPath.EncodeSegment(name, ordinal));
             }
             path = string.Join("/", segments.ToArray());
             Register(target, target.gameObject.scene.name, path);
@@ -126,14 +212,37 @@ namespace ULTRAKILL.Bloodlink.Levels
             string path;
             if (target == null || !TryBuildPath(target, out path)) return 0;
             Entry identity;
-            return HashStableIdentity(byInstance.TryGetValue(target.GetInstanceID(), out identity) ? identity.Scene : target.gameObject.scene.name, path, 0);
+            if (!byInstance.TryGetValue(target.GetInstanceID(), out identity))
+                return HashStableIdentity(target.gameObject.scene.name, path, 0);
+            // Scene and path of an entry never change (Register replaces the
+            // entry), so its key is computed once. Enemy snapshots, identity
+            // indexing and damage resolution ask for it several times a second.
+            if (identity.TransformKey == 0 && ReferenceEquals(identity.Path, path))
+                identity.TransformKey = HashStableIdentity(identity.Scene, path, 0);
+            return ReferenceEquals(identity.Path, path) ? identity.TransformKey : HashStableIdentity(identity.Scene, path, 0);
         }
 
-        internal static uint HashStableIdentity(string scene, string path, byte index)
+        // Allocation-free; identical to FNV-1a over UTF8(scene + "/" + path + "#" + index).
+        internal static uint HashStableIdentity(string scene, string path, byte index) => StableIdentityHash.Compute(scene, path, index);
+
+        private static readonly List<GameObject> rootScratch = new List<GameObject>();
+        private static List<GameObject> RootsOf(Scene scene)
         {
-            if (string.IsNullOrEmpty(scene) || string.IsNullOrEmpty(path)) return 0;
-            var bytes = Encoding.UTF8.GetBytes(scene + "/" + path + "#" + index);
-            unchecked { uint hash = 2166136261; foreach (var value in bytes) { hash ^= value; hash *= 16777619; } return hash == 0 ? 1u : hash; }
+            if (rootScratch.Capacity < scene.rootCount) rootScratch.Capacity = scene.rootCount;
+            scene.GetRootGameObjects(rootScratch);
+            return rootScratch;
+        }
+
+        private static class ComponentScratch<T> where T : Component { internal static readonly List<T> List = new List<T>(); }
+        // Every replicated record resolves its target here: no array per lookup.
+        private static T ComponentOf<T>(Transform target, byte index) where T : Component
+        {
+            if (typeof(T) == typeof(Transform)) return index == 0 ? (T)(Component)target : null;
+            var list = ComponentScratch<T>.List;
+            target.GetComponents(list);
+            var found = index < list.Count ? list[index] : null;
+            list.Clear();
+            return found;
         }
 
         internal static T Resolve<T>(string sceneName, string path, byte index) where T : Component
@@ -142,9 +251,7 @@ namespace ULTRAKILL.Bloodlink.Levels
             Entry entry;
             if (byPath.TryGetValue(sceneName + "|" + path, out entry))
             {
-                if (entry.Transform == null) return null;
-                var values = entry.Transform.GetComponents<T>();
-                return index < values.Length ? values[index] : null;
+                return entry.Transform == null ? null : ComponentOf<T>(entry.Transform, index);
             }
             var scene = SceneManager.GetSceneByName(sceneName);
             if (!scene.IsValid() && IsCurrentScene(sceneName)) scene = SceneManager.GetActiveScene();
@@ -158,17 +265,17 @@ namespace ULTRAKILL.Bloodlink.Levels
                 Transform found = null;
                 if (current == null)
                 {
-                    foreach (var root in scene.GetRootGameObjects()) if (root.name == name && seen++ == ordinal) { found = root.transform; break; }
+                    foreach (var root in RootsOf(scene)) if (root.name == name && seen++ == ordinal) { found = root.transform; break; }
+                    rootScratch.Clear();
                 }
-                else for (var i = 0; i < current.childCount; i++)
+                else for (int i = 0, children = current.childCount; i < children; i++)
                 { var child = current.GetChild(i); if (child.name == name && seen++ == ordinal) { found = child; break; } }
                 if (found == null) return null;
                 current = found;
             }
             if (current == null) return null;
             Register(current, sceneName, path);
-            var components = current.GetComponents<T>();
-            return index < components.Length ? components[index] : null;
+            return ComponentOf<T>(current, index);
         }
 
         internal static T ResolveNear<T>(string sceneName, string path, byte index, Vector3 position) where T : Component

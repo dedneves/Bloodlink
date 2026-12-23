@@ -21,6 +21,8 @@ namespace ULTRAKILL.Bloodlink.Core
         private static readonly object sync = new object();
         private static bool initialized;
         private static string isolatedPath;
+        // Held for the life of the process: number 1 is the game's own files,
+        // so two copies opened at the same moment cannot both take them.
         private static Mutex profileMutex;
 
         private static bool Prefix(ref string __result)
@@ -55,13 +57,19 @@ namespace ULTRAKILL.Bloodlink.Core
                     }
 
                     var normalPath = Path.Combine(installDirectory.FullName, "Preferences");
-                    if (!IsFileLocked(Path.Combine(normalPath, "Prefs.json")))
+                    var installHash = HashPath(normalPath);
+                    if (TryClaim(installHash, 1))
                     {
-                        path = null;
-                        return false;
+                        // A copy without the mod holds the file but not the claim.
+                        if (!IsFileLocked(Path.Combine(normalPath, "Prefs.json")))
+                        {
+                            path = null;
+                            return false;
+                        }
+                        profileMutex.ReleaseMutex(); profileMutex.Dispose(); profileMutex = null;
                     }
 
-                    isolatedPath = ClaimProfilePath(normalPath);
+                    isolatedPath = ClaimProfilePath(installHash);
                     Directory.CreateDirectory(isolatedPath);
                     var plugin = BloodlinkPlugin.Instance;
                     if (plugin != null) plugin.LogIsolatedPreferences(isolatedPath);
@@ -86,35 +94,31 @@ namespace ULTRAKILL.Bloodlink.Core
             }
         }
 
-        private static string ClaimProfilePath(string normalPath)
+        private static string ClaimProfilePath(string installHash)
         {
-            var installHash = HashPath(normalPath);
             var localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var profileRoot = Path.Combine(localData, "ULTRAKILL", "BloodlinkInstances", installHash);
             for (var slot = 2; slot <= 4; slot++)
-            {
-                var mutex = new Mutex(false, "Local\\BloodlinkPrefs_" + installHash + "_" + slot);
-                try
-                {
-                    if (mutex.WaitOne(0))
-                    {
-                        profileMutex = mutex;
-                        return Path.Combine(profileRoot, "Instance-" + slot);
-                    }
-                }
-                catch (AbandonedMutexException)
-                {
-                    profileMutex = mutex;
-                    return Path.Combine(profileRoot, "Instance-" + slot);
-                }
-                catch (Exception)
-                {
-                    mutex.Dispose();
-                }
-            }
+                if (TryClaim(installHash, slot)) return Path.Combine(profileRoot, "Instance-" + slot);
 
             // Preserve isolation even if more than four game processes share one install.
             return Path.Combine(profileRoot, "Process-" + System.Diagnostics.Process.GetCurrentProcess().Id);
+        }
+
+        private static bool TryClaim(string installHash, int slot)
+        {
+            Mutex mutex = null;
+            try
+            {
+                mutex = new Mutex(false, "Local\\BloodlinkPrefs_" + installHash + "_" + slot);
+                bool claimed;
+                try { claimed = mutex.WaitOne(0); }
+                catch (AbandonedMutexException) { claimed = true; }
+                if (claimed) { profileMutex = mutex; return true; }
+            }
+            catch (Exception) { }
+            if (mutex != null) mutex.Dispose();
+            return false;
         }
 
         private static string HashPath(string path)

@@ -1,0 +1,9 @@
+{
+    "name": "BLOODLINK",
+    "version_number": "0.156.0",
+    "website_url": "https://github.com/dedneves/Bloodlink",
+    "description": "Steam co-op for ULTRAKILL. Fight through the campaign, Sandbox and Cyber Grind with friends. Includes voice and text chat, Museum chess, a co-op HUD and replay tools.",
+    "dependencies": [
+        "BepInEx-BepInExPack-5.4.2305"
+    ]
+}

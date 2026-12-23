@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using ULTRAKILL.Bloodlink.Networking;
 
@@ -60,6 +60,8 @@ namespace ULTRAKILL.Bloodlink.Levels
             readyPlayers.Add(playerId);
             return true;
         }
+
+        internal bool ContainsParticipant(uint playerId) => participants.Contains(playerId);
 
         public bool IsPlayerReady(uint playerId)
         {

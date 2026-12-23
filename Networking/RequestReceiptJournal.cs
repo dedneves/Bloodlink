@@ -19,6 +19,16 @@ namespace ULTRAKILL.Bloodlink.Networking
             receipts[key] = payload;
             while (order.Count > capacity) receipts.Remove(order.Dequeue());
         }
+        public void Remove(uint player)
+        {
+            int count = order.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var key = order.Dequeue();
+                if ((uint)(key >> 32) == player) receipts.Remove(key);
+                else order.Enqueue(key);
+            }
+        }
         public void Clear() { receipts.Clear(); order.Clear(); }
     }
 }

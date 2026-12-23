@@ -1,4 +1,7 @@
+using System;
+using System.Collections;
 using HarmonyLib;
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -10,120 +13,303 @@ namespace ULTRAKILL.Bloodlink.UI
         private static void Postfix(MainMenuAgony __instance)
         {
             if (__instance.GetComponent<MainMenuMultiplayerButton>() == null)
-            {
                 __instance.gameObject.AddComponent<MainMenuMultiplayerButton>();
-                Core.BloodlinkPlugin.Instance?.LogMainMenuInjected();
-            }
         }
     }
 
     internal sealed class MainMenuMultiplayerButton : MonoBehaviour
     {
         internal static bool UiPresent { get; private set; }
-        private GameObject canvasObject;
 
-        private void Start()
+        private GameObject bloodlinkObject;
+        private RectTransform museumRect;
+        private Vector2 museumPosition;
+        private Vector2 museumSize;
+        private Vector2 museumPivot;
+        private Vector3 museumScale;
+        private HudOpenEffect museumEffect;
+        private bool museumEffectEnabled;
+        private ObjectActivateInSequence sequence;
+        private GameObject[] originalSequence;
+        private Button museumButton;
+        private Navigation originalMuseumNavigation;
+        private bool injected;
+        private float nextSearch;
+        private float nextDiagnostic;
+
+        private void Update()
         {
-            canvasObject = new GameObject("Bloodlink Multiplayer Menu Button", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
-            var menuOwner = GetComponent<MainMenuAgony>();
-            var menuField = AccessTools.Field(typeof(MainMenuAgony), "mainMenu");
-            var visibleMenu = menuField != null && menuOwner != null ? menuField.GetValue(menuOwner) as GameObject : null;
-            canvasObject.transform.SetParent(visibleMenu != null ? visibleMenu.transform : transform, false);
-            var canvas = canvasObject.GetComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 1000;
-            canvas.overrideSorting = true;
+            if (injected || Time.unscaledTime < nextSearch) return;
+            nextSearch = Time.unscaledTime + 0.25f;
+            var menu = GetComponent<MainMenuAgony>();
+            if (menu == null || menu.mainMenu == null) return;
 
-            var scaler = canvasObject.GetComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920, 1080);
-            scaler.matchWidthOrHeight = 0.5f;
-
-            var buttonObject = new GameObject("Multiplayer", typeof(RectTransform), typeof(Image), typeof(Button));
-            buttonObject.transform.SetParent(canvasObject.transform, false);
-            var rect = buttonObject.GetComponent<RectTransform>();
-            rect.anchorMin = new Vector2(0, 0);
-            rect.anchorMax = new Vector2(0, 0);
-            rect.pivot = new Vector2(0, 0);
-            rect.anchoredPosition = new Vector2(56, 48);
-            rect.sizeDelta = new Vector2(300, 74);
-
-            var image = buttonObject.GetComponent<Image>();
-            image.color = new Color(0.12f, 0.035f, 0.045f, 0.98f);
-            var button = buttonObject.GetComponent<Button>();
-            button.targetGraphic = image;
-            button.navigation = new Navigation { mode = Navigation.Mode.None };
-            button.transition = Selectable.Transition.ColorTint;
-            button.colors = new ColorBlock
+            // These are the native objects in specialscenes_scenes_mainmenu.bundle:
+            // Canvas/Main Menu (1)/LeftSide/{Continue,Credits}. Credits opens MUSEUM.
+            // Use their complete image/button/text objects, never a detached label.
+            var side = menu.mainMenu.transform.Find("LeftSide");
+            if (side == null) return;
+            var play = FindNativeButton(side, "Continue", "PLAY", "START");
+            var museum = FindNativeButton(side, "Credits", "MUSEUM");
+            if (play == null || museum == null)
             {
-                normalColor = Color.white,
-                highlightedColor = new Color(1f, 0.76f, 0.76f, 1f),
-                pressedColor = new Color(0.78f, 0.52f, 0.52f, 1f),
-                selectedColor = Color.white,
-                disabledColor = new Color(0.45f, 0.45f, 0.45f, 0.6f),
-                colorMultiplier = 1f,
-                fadeDuration = 0.08f
-            };
-            var outline = buttonObject.AddComponent<Outline>();
-            outline.effectColor = new Color(0.42f, 0.025f, 0.04f, 0.95f);
-            outline.effectDistance = new Vector2(1.5f, -1.5f);
-            button.onClick.AddListener(() => Core.BloodlinkPlugin.Instance?.OpenMultiplayerPanel());
+                if (Time.unscaledTime >= nextDiagnostic)
+                {
+                    nextDiagnostic = Time.unscaledTime + 5f;
+                    Core.BloodlinkPlugin.Instance?.LogMainMenuButtonSearch(
+                        side.GetComponentsInChildren<Button>(true).Length, play != null, museum != null,
+                        "LeftSide native controls");
+                }
+                return;
+            }
 
-            var accentObject = new GameObject("Accent", typeof(RectTransform), typeof(Image));
-            accentObject.transform.SetParent(buttonObject.transform, false);
-            var accentRect = accentObject.GetComponent<RectTransform>();
-            accentRect.anchorMin = new Vector2(0, 0);
-            accentRect.anchorMax = new Vector2(0, 1);
-            accentRect.pivot = new Vector2(0, 0.5f);
-            accentRect.anchoredPosition = Vector2.zero;
-            accentRect.sizeDelta = new Vector2(5, 0);
-            accentObject.GetComponent<Image>().color = new Color(0.9f, 0.045f, 0.065f, 1f);
-            accentObject.GetComponent<Image>().raycastTarget = false;
-
-            var title = CreateLabel(buttonObject.transform, "Title", "MULTIPLAYER", 25,
-                FontStyle.Bold, TextAnchor.LowerLeft, new Vector2(28, 0.45f), new Vector2(-12, -8));
-            var subtitle = CreateLabel(buttonObject.transform, "Subtitle", "HOST   /   JOIN   /   CO-OP", 12,
-                FontStyle.Bold, TextAnchor.UpperLeft, new Vector2(28, 8), new Vector2(-12, -42));
-            subtitle.color = new Color(0.84f, 0.72f, 0.72f, 1f);
-            UiPresent = true;
+            var sourceRect = play.transform as RectTransform;
+            var nativeMuseumRect = museum.transform as RectTransform;
+            if (sourceRect == null || nativeMuseumRect == null || nativeMuseumRect.rect.width <= MainMenuButtonRow.Gap) return;
+            Inject(side, play, museum, nativeMuseumRect);
         }
 
-        private static Text CreateLabel(Transform parent, string objectName, string value, int fontSize,
-            FontStyle fontStyle, TextAnchor alignment, Vector2 offsetMin, Vector2 offsetMax)
+        private void Inject(Transform side, Button play, Button museum, RectTransform nativeMuseumRect)
         {
-            var labelObject = new GameObject(objectName, typeof(RectTransform), typeof(Text));
-            labelObject.transform.SetParent(parent, false);
-            var rect = labelObject.GetComponent<RectTransform>();
-            rect.anchorMin = Vector2.zero;
-            rect.anchorMax = Vector2.one;
-            rect.offsetMin = offsetMin;
-            rect.offsetMax = offsetMax;
-            var label = labelObject.GetComponent<Text>();
-            label.font = Resources.GetBuiltinResource<Font>("Arial.ttf");
-            if (label.font == null) label.font = Font.CreateDynamicFontFromOSFont("Arial", fontSize);
-            label.text = value;
-            label.fontSize = fontSize;
-            label.fontStyle = fontStyle;
-            label.alignment = alignment;
-            label.color = Color.white;
-            label.raycastTarget = false;
-            return label;
+            Core.BloodlinkPlugin.Instance?.RegisterNativeTerminalTemplate(museum, side.parent.gameObject);
+            museumRect = nativeMuseumRect;
+            museumButton = museum;
+            museumPosition = museumRect.anchoredPosition;
+            museumSize = museumRect.sizeDelta;
+            museumPivot = museumRect.pivot;
+            museumScale = museumRect.localScale;
+            originalMuseumNavigation = museum.navigation;
+            var row = new MainMenuButtonRow(museumRect.rect.width, museumRect.rect.height,
+                museumPosition.x, museumPosition.y, museumPivot.x, museumPivot.y);
+
+            // Instantiate under an inactive parent so copied gamepad/open effects
+            // cannot select the clone or play its single-player opening sequence.
+            var staging = new GameObject("Bloodlink menu staging", typeof(RectTransform));
+            staging.SetActive(false);
+            staging.transform.SetParent(side, false);
+            bloodlinkObject = NativeMenuButtonFactory.Clone(play, staging.transform,
+                "Bloodlink", "BLOODLINK", OpenPanel);
+            bloodlinkObject.name = "Bloodlink";
+            bloodlinkObject.SetActive(false);
+
+            foreach (var selector in bloodlinkObject.GetComponentsInChildren<GamepadObjectSelector>(true))
+            {
+                selector.enabled = false;
+                Destroy(selector);
+            }
+            foreach (var effect in bloodlinkObject.GetComponentsInChildren<HudOpenEffect>(true))
+            {
+                effect.animating = false;
+                effect.enabled = false;
+            }
+
+            var button = bloodlinkObject.GetComponent<Button>();
+            button.onClick = new Button.ButtonClickedEvent();
+            button.onClick.AddListener(OpenPanel);
+            button.enabled = true;
+            button.interactable = true;
+            SetNativeLabel(bloodlinkObject, "BLOODLINK");
+            ApplyOutlinedStyle(button, museum);
+
+            var rect = (RectTransform)bloodlinkObject.transform;
+            rect.SetParent(side, false);
+            rect.SetSiblingIndex(museumRect.GetSiblingIndex() + 1);
+            rect.anchorMin = museumRect.anchorMin;
+            rect.anchorMax = museumRect.anchorMax;
+            rect.pivot = new Vector2(0f, 1f);
+            rect.localRotation = museumRect.localRotation;
+            rect.localScale = Vector3.one;
+            rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, row.BloodlinkWidth);
+            rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, row.Height);
+            rect.anchoredPosition = new Vector2(row.BloodlinkLeft, row.Top);
+            ConfigureOpeningAnimation(rect, play.GetComponent<HudOpenEffect>());
+
+            museumEffect = museumRect.GetComponent<HudOpenEffect>();
+            if (museumEffect != null)
+            {
+                museumEffectEnabled = museumEffect.enabled;
+                museumEffect.animating = false;
+                museumEffect.enabled = false;
+            }
+            museumRect.pivot = new Vector2(0f, 1f);
+            museumRect.localScale = Vector3.one;
+            museumRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, row.MuseumWidth);
+            museumRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, row.Height);
+            museumRect.anchoredPosition = new Vector2(row.Left, row.Top);
+
+            RegisterOpeningSequence(side, museum.gameObject);
+            ConnectNavigation(side, museum, button);
+            // Keep the clone hidden until its turn in the native opening sequence.
+            // The coroutine also covers injection after that sequence has started.
+            StartCoroutine(RevealWithNativeMenu(museum));
+            Destroy(staging);
+
+            injected = true;
+            UiPresent = isActiveAndEnabled && bloodlinkObject.activeInHierarchy;
+            Core.BloodlinkPlugin.Instance?.LogMainMenuButtonSearch(
+                side.GetComponentsInChildren<Button>(true).Length, true, true,
+                "Native LeftSide row: MUSEUM=" + row.MuseumWidth + ", BLOODLINK=" + row.BloodlinkWidth +
+                ", gap=" + MainMenuButtonRow.Gap + ", top=" + row.Top + ", height=" + row.Height);
+            Core.BloodlinkPlugin.Instance?.LogMainMenuInjected();
         }
+
+        private static Button FindNativeButton(Transform side, string name, params string[] labels)
+        {
+            var named = side.Find(name);
+            var candidate = named != null ? named.GetComponent<Button>() : null;
+            if (candidate != null && HasLabel(candidate, labels)) return candidate;
+            foreach (var button in side.GetComponentsInChildren<Button>(true))
+                if (button.transform.parent == side && HasLabel(button, labels)) return button;
+            return null;
+        }
+
+        private static bool HasLabel(Button button, string[] labels)
+        {
+            foreach (var text in button.GetComponentsInChildren<TMP_Text>(true))
+                foreach (var label in labels)
+                    if (string.Equals(text.text.Trim(), label, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static void SetNativeLabel(GameObject root, string value)
+        {
+            foreach (var text in root.GetComponentsInChildren<TMP_Text>(true))
+            {
+                if (!string.Equals(text.text.Trim(), "PLAY", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(text.text.Trim(), "START", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(text.text.Trim(), value, StringComparison.OrdinalIgnoreCase)) continue;
+                text.text = value;
+                text.enableWordWrapping = false;
+                text.enableAutoSizing = true;
+                text.fontSizeMax = text.fontSize;
+                text.fontSizeMin = Math.Min(20f, text.fontSize);
+                text.margin = new Vector4(8f, 0f, 8f, 0f);
+                text.color = Color.white;
+            }
+        }
+
+        private static void ApplyOutlinedStyle(Button button, Button museum)
+        {
+            // Keep PLAY's filled silhouette behind MUSEUM's native sliced outline.
+            // Separate images let the fill be translucent without fading the border.
+            var background = button.GetComponent<Image>();
+            var nativeOutline = museum.GetComponent<Image>();
+            if (background == null || nativeOutline == null) return;
+            background.color = Color.black;
+            background.fillCenter = true;
+            background.raycastTarget = true;
+
+            var frameObject = new GameObject("Native white border", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+            var frameRect = (RectTransform)frameObject.transform;
+            frameRect.SetParent(button.transform, false);
+            frameRect.SetAsFirstSibling();
+            frameRect.anchorMin = Vector2.zero;
+            frameRect.anchorMax = Vector2.one;
+            frameRect.offsetMin = Vector2.zero;
+            frameRect.offsetMax = Vector2.zero;
+            var frame = frameObject.GetComponent<Image>();
+            frame.sprite = nativeOutline.sprite;
+            frame.type = Image.Type.Sliced;
+            frame.pixelsPerUnitMultiplier = nativeOutline.pixelsPerUnitMultiplier;
+            frame.fillCenter = false;
+            frame.color = Color.white;
+            frame.raycastTarget = false;
+            button.targetGraphic = frame;
+            button.transition = Selectable.Transition.ColorTint;
+            var colors = button.colors;
+            colors.normalColor = Color.white;
+            colors.highlightedColor = new Color(1f, 1f, 1f, 0.65f);
+            colors.selectedColor = Color.white;
+            colors.pressedColor = new Color(0.75f, 0.75f, 0.75f, 1f);
+            colors.disabledColor = new Color(1f, 1f, 1f, 0.4f);
+            colors.colorMultiplier = 1f;
+            button.colors = colors;
+            button.gameObject.AddComponent<MainMenuButtonHover>().Initialize(background, button);
+        }
+
+        private static void ConfigureOpeningAnimation(RectTransform rect, HudOpenEffect source)
+        {
+            var effect = rect.GetComponent<HudOpenEffect>();
+            if (effect == null) effect = rect.gameObject.AddComponent<HudOpenEffect>();
+            // HudOpenEffect caches the transform's scale. A clone made while PLAY
+            // is appearing can inherit 0.05 as its final scale, so reset the cache
+            // to the full scale before enabling the native effect on the clone.
+            effect.originalDimensions = Vector2.one;
+            effect.targetDimensions = Vector2.one;
+            effect.gotValues = true;
+            effect.animating = false;
+            effect.reverse = false;
+            effect.skip = false;
+            effect.dontUseScale = false;
+            effect.YFirst = source != null && source.YFirst;
+            effect.originalSpeed = source != null && source.speed > 0f ? source.speed : 30f;
+            effect.speed = effect.originalSpeed;
+            effect.enabled = true;
+        }
+
+        private IEnumerator RevealWithNativeMenu(Button museum)
+        {
+            while (museum != null && bloodlinkObject != null && !museum.gameObject.activeInHierarchy)
+                yield return null;
+            if (museum == null || bloodlinkObject == null) yield break;
+            if (sequence != null && sequence.delay > 0f) yield return new WaitForSeconds(sequence.delay);
+            if (bloodlinkObject != null) bloodlinkObject.SetActive(true);
+        }
+
+        private void RegisterOpeningSequence(Transform side, GameObject museum)
+        {
+            sequence = side.GetComponent<ObjectActivateInSequence>();
+            if (sequence == null || sequence.objectsToActivate == null) return;
+            originalSequence = sequence.objectsToActivate;
+            var museumIndex = Array.IndexOf(originalSequence, museum);
+            if (museumIndex < 0) return;
+            var updated = new GameObject[originalSequence.Length + 1];
+            Array.Copy(originalSequence, 0, updated, 0, museumIndex + 1);
+            updated[museumIndex + 1] = bloodlinkObject;
+            Array.Copy(originalSequence, museumIndex + 1, updated, museumIndex + 2,
+                originalSequence.Length - museumIndex - 1);
+            sequence.objectsToActivate = updated;
+        }
+
+        private static void ConnectNavigation(Transform side, Button museum, Button bloodlink)
+        {
+            var optionsTransform = side.Find("Options");
+            var quitTransform = side.Find("Quit");
+            var navigation = museum.navigation;
+            navigation.mode = Navigation.Mode.Explicit;
+            navigation.selectOnUp = optionsTransform != null ? optionsTransform.GetComponent<Button>() : null;
+            navigation.selectOnDown = quitTransform != null ? quitTransform.GetComponent<Button>() : null;
+            navigation.selectOnLeft = bloodlink;
+            navigation.selectOnRight = bloodlink;
+            museum.navigation = navigation;
+            navigation.selectOnLeft = museum;
+            navigation.selectOnRight = museum;
+            bloodlink.navigation = navigation;
+        }
+
+        private static void OpenPanel() => Core.BloodlinkPlugin.Instance?.OpenMultiplayerPanel();
 
         private void OnEnable()
         {
-            if (canvasObject != null) UiPresent = true;
+            UiPresent = injected && bloodlinkObject != null && bloodlinkObject.activeInHierarchy;
         }
 
-        private void OnDisable()
-        {
-            UiPresent = false;
-        }
+        private void OnDisable() { UiPresent = false; }
 
         private void OnDestroy()
         {
             UiPresent = false;
-            if (canvasObject != null) Destroy(canvasObject);
+            if (sequence != null && originalSequence != null) sequence.objectsToActivate = originalSequence;
+            if (museumRect != null)
+            {
+                museumRect.pivot = museumPivot;
+                museumRect.anchoredPosition = museumPosition;
+                museumRect.sizeDelta = museumSize;
+                museumRect.localScale = museumScale;
+            }
+            if (museumButton != null) museumButton.navigation = originalMuseumNavigation;
+            if (museumEffect != null) museumEffect.enabled = museumEffectEnabled;
+            if (bloodlinkObject != null) Destroy(bloodlinkObject);
         }
     }
 }

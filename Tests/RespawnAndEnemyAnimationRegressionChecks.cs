@@ -12,9 +12,7 @@ internal static partial class Program
     {
         // Exercise the production snapshot writer/reader, including its numeric
         // sanitization, rather than a second implementation in this test runner.
-        var pluginPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-            "..", "..", "..", "..", "bin", "Release", "netstandard2.1", "ULTRAKILL.Bloodlink.dll"));
-        var assembly = System.Reflection.Assembly.LoadFrom(pluginPath);
+        var assembly = typeof(NetworkService).Assembly;
         var stateType = assembly.GetType("ULTRAKILL.Bloodlink.Enemies.EnemyWireState", true);
         var registryType = assembly.GetType("ULTRAKILL.Bloodlink.Enemies.EnemySyncRegistry", true);
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
@@ -105,8 +103,7 @@ internal static partial class Program
 
     private static void RespawnMovementNetworkChecks()
     {
-        int port;
-        using (var probe = new UdpClient(0)) port = ((IPEndPoint)probe.Client.LocalEndPoint).Port;
+        var port = SessionLink.FreePort();
         using (var host = new NetworkService())
         using (var client = new NetworkService())
         {

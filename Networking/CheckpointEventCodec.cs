@@ -84,7 +84,7 @@ namespace ULTRAKILL.Bloodlink.Networking
             foreach (var segment in path.Split('/'))
             {
                 string name; int ordinal; int legacyIndex;
-                if (!StableHierarchyPath.TryDecodeSegment(segment, out name, out ordinal) &&
+                if (!StableHierarchyPath.TryDecodeSegment(segment, out name, out ordinal) && !StableHierarchyPath.IsCheckpointLiveSegment(segment) &&
                     (!int.TryParse(segment, out legacyIndex) || legacyIndex < 0))
                     throw new ArgumentException("Invalid checkpoint identity segment.", nameof(path));
             }

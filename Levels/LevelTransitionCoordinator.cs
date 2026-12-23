@@ -27,6 +27,8 @@ namespace ULTRAKILL.Bloodlink.Levels
         private static bool clientReadyOverlayDismissed;
         private static bool clientStartReceived;
         private static bool clientSceneLoadObserved;
+        private static bool clientLoadIssued;
+        private static float nextClientLoadAttempt;
         private static bool recoveryTransitionActive;
         private static string recoverySceneName;
         private static string snapshotRecoveryScene;
@@ -66,6 +68,8 @@ namespace ULTRAKILL.Bloodlink.Levels
             clientReadyOverlayDismissed = false;
             clientStartReceived = false;
             clientSceneLoadObserved = false;
+            clientLoadIssued = false;
+            nextClientLoadAttempt = 0;
             recoveryTransitionActive = false;
             recoverySceneName = null;
             clientReadyPlayerCount = 0;
@@ -99,9 +103,7 @@ namespace ULTRAKILL.Bloodlink.Levels
                     sceneHelper.StopCoroutine(transitionLoadCoroutine);
 
                 transitionLoadCoroutine = null;
-                var pendingSceneProperty = typeof(SceneHelper).GetProperty(nameof(SceneHelper.PendingScene));
-                var pendingSceneSetter = pendingSceneProperty != null ? pendingSceneProperty.GetSetMethod(true) : null;
-                if (pendingSceneSetter != null) pendingSceneSetter.Invoke(null, new object[] { null });
+                SceneHelper.PendingScene = null;
                 SceneHelper.DismissBlockers();
                 return true;
             }
@@ -113,6 +115,16 @@ namespace ULTRAKILL.Bloodlink.Levels
         }
 
         internal static bool IsClientWaitingForStart { get { return clientTransitionActive && !clientStartReceived; } }
+        // A join-only barrier does not stop the existing world's simulation.
+        internal static bool BlocksSharedWorldSimulation =>
+            (hostTransitionActive && !joinOnlyBarrier && !readiness.IsStarted) || clientTransitionActive || !string.IsNullOrEmpty(SceneHelper.PendingScene);
+        internal static bool CanDriveMechanisms(uint playerId)
+        {
+            if(!hostTransitionActive||readiness.IsStarted)return true;
+            if(joinOnlyBarrier)return !readiness.ContainsParticipant(playerId)||readiness.IsPlayerReady(playerId);
+            var plugin=BloodlinkPlugin.Instance;
+            return plugin!=null&&playerId==plugin.Network.LocalPlayerId?readiness.IsHostReady:readiness.IsPlayerReady(playerId);
+        }
         internal static bool IsTransitionInProgress
         {
             get { return (hostTransitionActive && !readiness.IsStarted) || clientTransitionActive || !string.IsNullOrEmpty(SceneHelper.PendingScene); }
@@ -122,6 +134,29 @@ namespace ULTRAKILL.Bloodlink.Levels
             get { return (hostTransitionActive && !readiness.IsStarted) ||
                 (clientTransitionActive && !clientReadyOverlayDismissed) || recoveryTransitionActive; }
         }
+        internal static bool IsGameLoading
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(SceneHelper.PendingScene)) return true;
+                SceneHelper helper;
+                return MonoSingleton<SceneHelper>.TryGetInstance(out helper) &&
+                    helper.loadingBlocker != null && helper.loadingBlocker.activeInHierarchy;
+            }
+        }
+
+        internal static bool ShowReadinessUi
+        {
+            get
+            {
+                var plugin = BloodlinkPlugin.Instance;
+                return !LevelSceneReadinessPolicy.IsMainMenu(SceneHelper.CurrentScene) &&
+                    LevelSceneReadinessPolicy.CanPresentOverlay(ShowLoadingOverlay, IsGameLoading,
+                    IsTargetSceneFullyLoaded(activeSceneName), RequiresPlayerSpawn(activeSceneName),
+                    plugin != null && plugin.HasActivePlayerMovement);
+            }
+        }
+
         internal static string LoadingStatus
         {
             get
@@ -152,6 +187,14 @@ namespace ULTRAKILL.Bloodlink.Levels
 
         private static bool Prefix(string sceneName, bool noBlocker, ref Coroutine __result)
         {
+            var existingPlugin = BloodlinkPlugin.Instance;
+            if (existingPlugin != null && existingPlugin.IsConnected)
+                foreach (var positionInfo in Object.FindObjectsOfType<PlayerPosInfo>())
+                {
+                    positionInfo.noPosition = true;
+                    positionInfo.velocity = Vector3.zero;
+                    positionInfo.wooshTime = 0f;
+                }
             var forceReload = forceNextReload;
             forceNextReload = false;
             var plugin = BloodlinkPlugin.Instance;
@@ -167,7 +210,10 @@ namespace ULTRAKILL.Bloodlink.Levels
                 plugin.LogRejectedClientTransition(sceneName);
                 return false;
             }
-            if ((hostTransitionActive && !readiness.IsStarted) || !string.IsNullOrEmpty(SceneHelper.PendingScene))
+            // Someone still loading into the current level does not hold the party
+            // back: the new PREPARE replaces theirs. Refusing here also stranded the
+            // host, whose results screen is already gone when this runs.
+            if ((hostTransitionActive && !joinOnlyBarrier && !readiness.IsStarted) || !string.IsNullOrEmpty(SceneHelper.PendingScene))
             {
                 __result = null;
                 plugin.SetLevelTransitionStatus("Another level transition is still in progress.");
@@ -190,6 +236,9 @@ namespace ULTRAKILL.Bloodlink.Levels
             plugin.Network.BroadcastReliable(MessageType.LevelTransition,
                 LevelTransitionCodec.Encode(activeTransitionId, LevelTransitionStage.Prepare, sceneName, activeForceReload,
                     ReadyPlayerCount(), TotalPlayerCount(), readiness.GetReadyPlayerIds(), (byte)plugin.SessionDifficulty));
+            // Publish the confirmed route immediately so client HUDs show the
+            // same destination the host is actually loading.
+            plugin.PublishNextDestination(sceneName);
             plugin.LogLevelTransition("Preparing level " + activeTransitionId + ": " + sceneName);
             return true;
         }
@@ -235,17 +284,14 @@ namespace ULTRAKILL.Bloodlink.Levels
                 return;
             }
             if (transition.Stage != LevelTransitionStage.Start) return;
-            if (!clientTransitionActive ||
-                !string.Equals(transition.SceneName, activeSceneName, System.StringComparison.Ordinal))
+            if (!clientTransitionActive || !LevelSceneReadinessPolicy.MatchesTransition(activeTransitionId,
+                activeSceneName, transition.TransitionId, transition.SceneName))
             {
                 plugin.LogLevelTransition("Ignored START for transition " + transition.TransitionId + " (" + transition.SceneName +
                     "); client is waiting for " + activeTransitionId + " (" + (activeSceneName ?? "none") + ").");
                 return;
             }
 
-            if (transition.TransitionId != activeTransitionId)
-                plugin.LogLevelTransition("Reconciling client transition " + activeTransitionId + " with host START " + transition.TransitionId + ".");
-            activeTransitionId = transition.TransitionId;
             activeForceReload = transition.ForceReload;
             clientStartReceived = true;
             SessionDifficultyOverride.Apply(transition.Difficulty);
@@ -284,6 +330,8 @@ namespace ULTRAKILL.Bloodlink.Levels
             clientStartReceived = false;
             nextClientReadyRetryAt = 0f;
             clientSceneLoadObserved = false;
+            clientLoadIssued = false;
+            nextClientLoadAttempt = 0;
             snapshotRecoveryScene = null;
             plugin.SetSceneSnapshotSyncReady(false);
             clientReadyPlayerCount = transition.ReadyPlayerCount;
@@ -302,6 +350,7 @@ namespace ULTRAKILL.Bloodlink.Levels
                 return;
             }
 
+            clientLoadIssued = true;
             allowSceneLoad = true;
             try { SceneHelper.LoadSceneAsync(transition.SceneName); }
             finally { allowSceneLoad = false; }
@@ -338,9 +387,11 @@ namespace ULTRAKILL.Bloodlink.Levels
                 SceneHelper.PendingScene, active.IsValid(), active.isLoaded);
         }
 
-        private static bool IsCampaignLevel(string sceneName)
+        private static bool RequiresPlayerSpawn(string sceneName)
         {
-            return !string.IsNullOrEmpty(sceneName) && sceneName.StartsWith("Level ", System.StringComparison.Ordinal);
+            return !string.IsNullOrEmpty(sceneName) &&
+                (sceneName.StartsWith("Level ", System.StringComparison.Ordinal) ||
+                 sceneName == SecretMissionCatalog.SandboxScene || sceneName == SecretMissionCatalog.CyberGrindScene);
         }
 
         private static string GetSceneLoadPhase(string targetScene, bool sceneObserved)
@@ -352,7 +403,7 @@ namespace ULTRAKILL.Bloodlink.Levels
                     : "WAITING FOR SCENE LOAD: " + pending;
             if (!IsTargetSceneFullyLoaded(targetScene)) return "WAITING FOR SCENE ACTIVATION";
             var plugin = BloodlinkPlugin.Instance;
-            if (IsCampaignLevel(targetScene) && (plugin == null || !plugin.HasActivePlayerMovement))
+            if (RequiresPlayerSpawn(targetScene) && (plugin == null || !plugin.HasActivePlayerMovement))
                 return "WAITING FOR PLAYER SPAWN";
             return "FINALIZING LEVEL SETUP";
         }
@@ -381,7 +432,8 @@ namespace ULTRAKILL.Bloodlink.Levels
                 // A READY packet is the host's authorization to begin live play.
                 // Never let a client confirm while Unity still has the previous
                 // scene active or a target scene load pending.
-                if (!IsTargetSceneFullyLoaded(activeSceneName)) return false;
+                if (!ShowReadinessUi && !(LevelSceneReadinessPolicy.IsMainMenu(activeSceneName) &&
+                    !IsGameLoading && IsTargetSceneFullyLoaded(activeSceneName))) return false;
                 if (plugin.IsHost) return hostTransitionActive && !joinOnlyBarrier && !readiness.IsStarted && !readiness.IsHostReady;
                 return clientTransitionActive && !clientSceneReady;
             }
@@ -493,23 +545,22 @@ namespace ULTRAKILL.Bloodlink.Levels
                 !plugin.Network.Players.ContainsKey(senderId)) return;
             var transition = LevelTransitionCodec.Decode(payload);
             if (transition.Stage != LevelTransitionStage.Ready ||
-                !string.Equals(transition.SceneName, activeSceneName, System.StringComparison.Ordinal)) return;
+                !LevelSceneReadinessPolicy.MatchesTransition(activeTransitionId, activeSceneName,
+                    transition.TransitionId, transition.SceneName)) return;
 
             if (readiness.IsStarted)
             {
                 readiness.MarkPlayerReady(senderId, activeTransitionId, activeSceneName);
-                plugin.SendCurrentCheckpointToPlayer(senderId, activeSceneName);
-                plugin.SendInitialEnemySnapshot(senderId);
-                plugin.Network.SendToPlayer(senderId, MessageType.LevelTransition,
-                    LevelTransitionCodec.Encode(activeTransitionId, LevelTransitionStage.Start, activeSceneName, activeForceReload,
-                        ReadyPlayerCount(), TotalPlayerCount(), readiness.GetReadyPlayerIds(), (byte)plugin.SessionDifficulty));
+                var started = activeTransitionId;
+                plugin.QueueInitialSnapshot(senderId, () => activeTransitionId == started && readiness.IsStarted,
+                    () => SendStartToPlayer(plugin, senderId));
                 return;
             }
             if (!readiness.MarkPlayerReady(senderId, activeTransitionId, activeSceneName)) return;
             BroadcastReadinessProgress(plugin);
             if (joinOnlyBarrier)
             {
-                CompleteJoinOnlyBarrier(plugin);
+                CompleteJoiningPlayer(plugin, senderId);
                 return;
             }
             TryStartHostTransition(plugin);
@@ -519,16 +570,19 @@ namespace ULTRAKILL.Bloodlink.Levels
         {
             var plugin = BloodlinkPlugin.Instance;
             if (plugin == null || !plugin.IsHost || !plugin.IsConnected) return false;
-            if (!hostTransitionActive)
+            if (!hostTransitionActive || readiness.IsStarted)
             {
                 var sceneName = SceneHelper.CurrentScene;
-                if (string.IsNullOrWhiteSpace(sceneName)) return false;
+                // The menu has no READY UI: a lobby is not a level barrier.
+                if (string.IsNullOrWhiteSpace(sceneName) || LevelSceneReadinessPolicy.IsMainMenu(sceneName)) return false;
                 unchecked { nextTransitionId++; }
                 if (nextTransitionId == 0) nextTransitionId = 1;
                 activeTransitionId = nextTransitionId;
                 activeSceneName = sceneName;
                 hostPreviousSceneName = sceneName;
-                activeForceReload = false;
+                // A joining peer may already have mutated this map offline.
+                // Reload only the joining clients; the live host is not reloaded.
+                activeForceReload = true;
                 hostTransitionActive = true;
                 joinOnlyBarrier = true;
                 readiness.Begin(activeTransitionId, sceneName, new[] { playerId }, plugin.Network.LocalPlayerId);
@@ -558,12 +612,8 @@ namespace ULTRAKILL.Bloodlink.Levels
                 readiness.Reset();
                 return;
             }
-            if (joinOnlyBarrier && plugin != null && readiness.ReadyCount == readiness.ParticipantCount)
-            {
-                CompleteJoinOnlyBarrier(plugin);
-                return;
-            }
-            if (plugin != null && plugin.IsHost && hostTransitionActive && !readiness.IsStarted && readiness.IsHostReady)
+            // Every other joiner who is ready already has its baseline on the way.
+            if (!joinOnlyBarrier && plugin != null && plugin.IsHost && hostTransitionActive && !readiness.IsStarted && readiness.IsHostReady)
                 TryStartHostTransition(plugin);
         }
 
@@ -571,6 +621,23 @@ namespace ULTRAKILL.Bloodlink.Levels
         {
             var plugin = BloodlinkPlugin.Instance;
             if (plugin == null) return;
+            if (!plugin.IsHost && plugin.IsConnected && clientTransitionActive && !clientLoadIssued &&
+                !clientSceneLoadObserved && string.IsNullOrEmpty(SceneHelper.PendingScene) && Time.unscaledTime >= nextClientLoadAttempt)
+            {
+                nextClientLoadAttempt = Time.unscaledTime + 1;
+                if (!activeForceReload && IsTargetSceneFullyLoaded(activeSceneName)) clientSceneLoadObserved = true;
+                else
+                {
+                    allowSceneLoad = true;
+                    try { clientLoadIssued = true; transitionLoadCoroutine = SceneHelper.LoadSceneAsync(activeSceneName); }
+                    catch (System.Exception error) { clientLoadIssued = false; plugin.LogLevelTransition("Deferred client load failed: " + error.Message); }
+                    finally { allowSceneLoad = false; }
+                    plugin.LogLevelTransition("Resumed deferred client map load: " + activeSceneName);
+                }
+            }
+            // Menu transitions complete without requiring an invisible READY button.
+            if (LevelSceneReadinessPolicy.IsMainMenu(activeSceneName) && CanManuallyReady)
+                MarkLocalReady();
             if (!plugin.IsHost && clientTransitionActive && clientStartReceived && clientSceneReady && IsTargetSceneFullyLoaded(activeSceneName))
             {
                 CompleteClientTransition(plugin);
@@ -582,13 +649,22 @@ namespace ULTRAKILL.Bloodlink.Levels
                 SendClientReady(plugin, false);
                 nextClientReadyRetryAt = Time.unscaledTime + 1.5f;
             }
+            if (!plugin.IsHost && plugin.IsConnected && !clientTransitionActive && !string.IsNullOrEmpty(snapshotRecoveryScene) &&
+                string.IsNullOrEmpty(SceneHelper.PendingScene) && !IsTargetSceneFullyLoaded(snapshotRecoveryScene) && Time.unscaledTime >= nextClientLoadAttempt)
+            {
+                nextClientLoadAttempt = Time.unscaledTime + 1f;
+                allowSceneLoad = true;
+                try { SceneHelper.LoadSceneAsync(snapshotRecoveryScene); }
+                catch (System.Exception error) { plugin.LogLevelTransition("Deferred join load failed: " + error.Message); }
+                finally { allowSceneLoad = false; }
+            }
             if (!hostTransitionActive && !clientTransitionActive && !string.IsNullOrEmpty(snapshotRecoveryScene) &&
                 IsTargetSceneFullyLoaded(snapshotRecoveryScene))
             {
                 var recoveredScene = snapshotRecoveryScene;
                 snapshotRecoveryScene = null;
                 plugin.SetSceneSnapshotSyncReady(true);
-                plugin.BeginAutomaticWorldResync();
+                if (!LevelSceneReadinessPolicy.IsMainMenu(recoveredScene)) plugin.BeginAutomaticWorldResync();
                 plugin.LogLevelTransition("Resumed player snapshots after restoring " + recoveredScene + ".");
             }
             if (!plugin.IsHost && clientTransitionActive && !plugin.IsConnected)
@@ -660,26 +736,27 @@ namespace ULTRAKILL.Bloodlink.Levels
             plugin.LogLevelTransition("All connected players are ready for level " + activeTransitionId + ".");
         }
 
-        private static void CompleteJoinOnlyBarrier(BloodlinkPlugin plugin)
+        private static void CompleteJoiningPlayer(BloodlinkPlugin plugin, uint playerId)
         {
-            if (!joinOnlyBarrier || readiness.IsStarted || readiness.ReadyCount != readiness.ParticipantCount) return;
-            foreach (var player in plugin.Network.Players.Values)
-            {
-                if (!readiness.IsPlayerReady(player.PlayerId)) continue;
-                plugin.SendCurrentCheckpointToPlayer(player.PlayerId, activeSceneName);
-                plugin.SendInitialEnemySnapshot(player.PlayerId);
-            }
-            readiness.MarkStarted();
-            foreach (var player in plugin.Network.Players.Values)
-            {
-                if (player.PlayerId == plugin.Network.LocalPlayerId) continue;
-                plugin.Network.SendToPlayer(player.PlayerId, MessageType.LevelTransition,
-                    LevelTransitionCodec.Encode(activeTransitionId, LevelTransitionStage.Start, activeSceneName, activeForceReload,
-                        ReadyPlayerCount(), TotalPlayerCount(), readiness.GetReadyPlayerIds(), (byte)plugin.SessionDifficulty));
-            }
-            hostTransitionActive = false;
-            joinOnlyBarrier = false;
-            plugin.LogLevelTransition("Late joiners synchronized with the active level.");
+            if (!joinOnlyBarrier || !readiness.IsPlayerReady(playerId)) return;
+            var transition = activeTransitionId;
+            plugin.QueueInitialSnapshot(playerId, () => joinOnlyBarrier && activeTransitionId == transition && readiness.IsPlayerReady(playerId),
+                () => StartJoiningPlayer(plugin, playerId));
+        }
+
+        private static void SendStartToPlayer(BloodlinkPlugin plugin, uint playerId) =>
+            plugin.Network.SendToPlayer(playerId, MessageType.LevelTransition,
+                LevelTransitionCodec.Encode(activeTransitionId, LevelTransitionStage.Start, activeSceneName, activeForceReload,
+                    ReadyPlayerCount(), TotalPlayerCount(), readiness.GetReadyPlayerIds(), (byte)plugin.SessionDifficulty));
+
+        private static void StartJoiningPlayer(BloodlinkPlugin plugin, uint playerId)
+        {
+            SendStartToPlayer(plugin, playerId);
+            readiness.RemovePlayer(playerId);
+            if (readiness.ParticipantCount == 0)
+            { readiness.MarkStarted(); hostTransitionActive = joinOnlyBarrier = false; }
+            else BroadcastReadinessProgress(plugin);
+            plugin.LogLevelTransition("Late join player " + playerId + " started independently in " + activeSceneName);
         }
 
         private static bool SendClientReady(BloodlinkPlugin plugin, bool logFailure = true)
@@ -823,28 +900,29 @@ namespace ULTRAKILL.Bloodlink.Levels
             var plugin = BloodlinkPlugin.Instance;
             if (plugin == null || plugin.IsHost || !plugin.IsConnected || string.IsNullOrWhiteSpace(sceneName)) return;
             SessionDifficultyOverride.Apply(difficulty);
-            // The host emits this beacon only after its readiness barrier started.
-            // It recovers a missing START without guessing from a timeout or from
-            // the client's own READY click.
-            if (clientTransitionActive && string.Equals(sceneName, activeSceneName, System.StringComparison.Ordinal))
+            var action = JoinScenePolicy.Resolve(LevelSceneReadinessPolicy.IsMainMenu(sceneName),
+                IsTargetSceneFullyLoaded(sceneName), clientTransitionActive &&
+                string.Equals(sceneName, activeSceneName, System.StringComparison.Ordinal), !string.IsNullOrEmpty(SceneHelper.PendingScene));
+            if (action == JoinSceneAction.Ignore) return;
+            if (action == JoinSceneAction.CompleteBarrier)
             {
                 clientStartReceived = true;
                 if (clientSceneReady && IsTargetSceneFullyLoaded(sceneName)) CompleteClientTransition(plugin);
                 return;
             }
-            if (IsTargetSceneFullyLoaded(sceneName))
+            if (action == JoinSceneAction.ResyncExisting)
             {
-                // A late join can already be on the correct map while the host is
-                // unable to open a join-only barrier (for example, during another
-                // transition). Do not treat the scene beacon as a no-op: request
-                // the authoritative object/enemy/item state directly.
                 if (!plugin.Network.SceneSnapshotSyncReady) plugin.SetSceneSnapshotSyncReady(true);
                 plugin.BeginAutomaticWorldResync();
                 return;
             }
-            if (!string.IsNullOrEmpty(SceneHelper.PendingScene))
+            // Keep the destination while another native load is in progress.
+            // Previously this branch discarded the host's one-shot join message.
+            snapshotRecoveryScene = sceneName;
+            if (action == JoinSceneAction.DeferLoad)
             {
-                plugin.LogLevelTransition("Waiting for the current scene load before joining the host's active scene " + sceneName + ".");
+                plugin.SetSceneSnapshotSyncReady(false);
+                plugin.LogLevelTransition("Deferred joining the host's scene until the current load completes: " + sceneName);
                 return;
             }
             snapshotRecoveryScene = sceneName;

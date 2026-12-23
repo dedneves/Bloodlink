@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <CoreDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\BepInEx\core</CoreDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="HookInstructionChecks.cs" />
+    <Compile Include="../Levels/HookEventInstructions.cs" Link="HookEventInstructions.cs" />
+    <Reference Include="0Harmony"><HintPath>$(CoreDir)\0Harmony.dll</HintPath></Reference>
+    <Reference Include="MonoMod.Utils"><HintPath>$(CoreDir)\MonoMod.Utils.dll</HintPath></Reference>
+    <Reference Include="Mono.Cecil"><HintPath>$(CoreDir)\Mono.Cecil.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

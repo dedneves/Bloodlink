@@ -12,24 +12,64 @@ namespace ULTRAKILL.Bloodlink.Levels
     {
         private static bool applyingHostCommit;
 
-        private static bool Prefix(CheckPoint __instance)
+        // Checkpoints whose native activation (room copies included) ran here.
+        private static readonly HashSet<CheckPoint> ran = new HashSet<CheckPoint>();
+        internal static void ForgetDestroyed() => ran.RemoveWhere(checkpoint => checkpoint == null);
+        internal static bool MustStillRun(CheckPoint checkpoint) =>
+            CheckpointSessionState.MustStillRun(checkpoint.activated, ran.Contains(checkpoint));
+        // Same state the level's own ReactivateCheckpoint leaves, without its effect.
+        internal static void Rearm(CheckPoint checkpoint) { checkpoint.activated = false; checkpoint.firstTime = false; }
+
+        private static long started;
+        private static bool Prefix(CheckPoint __instance, out bool __state)
         {
+            started = System.Diagnostics.Stopwatch.GetTimestamp();
+            CheckpointIdentityHold.Begin();
+            __state = __instance != null && !__instance.activated;
             var plugin = BloodlinkPlugin.Instance;
             if (plugin == null || !plugin.IsConnected || plugin.IsHost || applyingHostCommit) return true;
             plugin.RequestCheckpoint(__instance);
             return false;
         }
 
-        private static void Postfix(CheckPoint __instance)
+        private static void Postfix(CheckPoint __instance, bool __state)
         {
+            if (!__state) return;
             var plugin = BloodlinkPlugin.Instance;
-            if (plugin == null || !plugin.IsHost || !plugin.IsConnected || applyingHostCommit) return;
+            if (plugin == null || !plugin.IsConnected || plugin.IsHost || applyingHostCommit) ran.Add(__instance);
+            if (plugin == null || !plugin.IsConnected) return;
+            // Native activation swaps every inherited room for a clone (InheritRoom).
+            // Give the clones their shared identity now, on both peers and before the
+            // commit is announced. They used to stay anonymous until the first
+            // respawn, so arenas, waves and mechanisms past a checkpoint (the 4-4
+            // V2 exit, 8-1 arenas) could not be addressed at all.
+            if (plugin.IsHost || applyingHostCommit)
+            {
+                long copied = System.Diagnostics.Stopwatch.GetTimestamp();
+                try { CheckpointRoomIdentity.Register(__instance); }
+                catch (System.Exception error) { plugin.LogPresentationWarning("Checkpoint room identity failed: " + error.Message); }
+                double scale = 1000d / System.Diagnostics.Stopwatch.Frequency;
+                Debug.Log("Bloodlink checkpoint: rooms=" + (__instance.newRooms != null ? __instance.newRooms.Count : 0) + ", copied in " +
+                    ((copied - started) * scale).ToString("F0") + " ms, identified in " + ((System.Diagnostics.Stopwatch.GetTimestamp() - copied) * scale).ToString("F0") + " ms");
+            }
+            if (!plugin.IsHost || applyingHostCommit) return;
             plugin.BroadcastCheckpointCommit(__instance);
         }
 
+        private static System.Exception Finalizer(System.Exception __exception)
+        { CheckpointIdentityHold.End(); return __exception; }
+
         internal static void ApplyHostCommit(CheckPoint checkpoint)
         {
-            if (checkpoint == null || checkpoint.activated) return;
+            if (checkpoint == null) return;
+            if (MustStillRun(checkpoint))
+            {
+                // Refusing it here left this machine without the copies the host
+                // plays in: enemies, doors and the exit of 4-4 had no counterpart.
+                Rearm(checkpoint);
+                BloodlinkPlugin.Instance?.LogLevelTransition("Running a checkpoint that started out taken: " + checkpoint.name);
+            }
+            if (checkpoint.activated) return;
             applyingHostCommit = true;
             try { checkpoint.ActivateCheckPoint(); }
             finally { applyingHostCommit = false; }
@@ -42,6 +82,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         private static CheckPoint pendingRequest;
         private static float nextRequestAt;
         private static CheckpointEventData pendingCommit;
+        internal static bool HasPendingCommit => pendingCommit != null;
         private static float nextCommitAttemptAt;
         private static CheckPoint predictedCheckpoint;
         private static CheckPoint previousCheckpoint;
@@ -49,10 +90,14 @@ namespace ULTRAKILL.Bloodlink.Levels
         private static bool predictionGraphicVisible;
         private static float predictionUntil;
 
+        internal static void ResetPendingForPartyRestart()
+        { ClearPrediction(); pendingRequest = null; pendingCommit = null; nextRequestAt = nextCommitAttemptAt = 0f; }
+
         internal static void OnSceneLoaded(string sceneName)
         {
             if (string.IsNullOrWhiteSpace(sceneName) || sceneName == "DontDestroyOnLoad") return;
             sessionState.BeginScene(sceneName);
+            CheckpointActivationPatch.ForgetDestroyed();
             ClearPrediction();
             pendingRequest = null;
             pendingCommit = null;
@@ -64,6 +109,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         {
             if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(sceneName)) return;
             sessionState.RecordCommit(sceneName, path);
+            BloodlinkPlugin.Instance?.AddSystemChat("checkpoint:" + sceneName + ":" + path, "Party checkpoint activated.", "Checkpoint do grupo ativado.", 30f);
         }
 
         internal static bool TryGetCurrentCheckpoint(string sceneName, out string path)

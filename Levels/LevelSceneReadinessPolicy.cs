@@ -4,6 +4,17 @@ namespace ULTRAKILL.Bloodlink.Levels
 {
     public static class LevelSceneReadinessPolicy
     {
+        public static bool IsMainMenu(string sceneName) =>
+            string.Equals(sceneName, "Main Menu", StringComparison.OrdinalIgnoreCase);
+
+        public static bool CanPresentOverlay(bool requested, bool gameLoading, bool targetLoaded,
+            bool campaignLevel, bool playerAvailable) =>
+            requested && !gameLoading && targetLoaded && (!campaignLevel || playerAvailable);
+
+        public static bool MatchesTransition(uint expectedId, string expectedScene, uint receivedId, string receivedScene) =>
+            expectedId != 0 && expectedId == receivedId && !string.IsNullOrWhiteSpace(expectedScene) &&
+            string.Equals(expectedScene, receivedScene, StringComparison.Ordinal);
+
         public static bool MatchesCurrentScene(string identity, string logicalScene, string unityScene)
         {
             return !string.IsNullOrWhiteSpace(identity) &&

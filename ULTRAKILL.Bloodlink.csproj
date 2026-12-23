@@ -12,10 +12,19 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="Tests/**/*.cs" />
+    <Compile Remove="Networking/LoopbackTransport.cs" />
+    <Compile Remove="Dependencies/**/*.cs" />
+    <Reference Include="Facepunch.Steamworks.Win64"><HintPath>$(GameManagedDir)\Facepunch.Steamworks.Win64.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.Addressables"><HintPath>$(GameManagedDir)\Unity.Addressables.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.ResourceManager"><HintPath>$(GameManagedDir)\Unity.ResourceManager.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.InputSystem"><HintPath>$(GameManagedDir)\Unity.InputSystem.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="BepInEx"><HintPath>$(BepInExDir)\BepInEx.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(BepInExDir)\0Harmony.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Assembly-CSharp"><HintPath>$(GameManagedDir)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine"><HintPath>$(GameManagedDir)\UnityEngine.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>$(GameManagedDir)\Newtonsoft.Json.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule"><HintPath>$(GameManagedDir)\UnityEngine.JSONSerializeModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ImageConversionModule"><HintPath>$(GameManagedDir)\UnityEngine.ImageConversionModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.PhysicsModule"><HintPath>$(GameManagedDir)\UnityEngine.PhysicsModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.AnimationModule"><HintPath>$(GameManagedDir)\UnityEngine.AnimationModule.dll</HintPath><Private>false</Private></Reference>
@@ -26,20 +35,29 @@
     <Reference Include="UnityEngine.UIModule"><HintPath>$(GameManagedDir)\UnityEngine.UIModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.InputLegacyModule"><HintPath>$(GameManagedDir)\UnityEngine.InputLegacyModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.UI"><HintPath>$(GameManagedDir)\UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.TextMeshPro"><HintPath>$(GameManagedDir)\Unity.TextMeshPro.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.TextRenderingModule"><HintPath>$(GameManagedDir)\UnityEngine.TextRenderingModule.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Unity.Collections"><HintPath>$(GameManagedDir)\Unity.Collections.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Unity.Burst"><HintPath>$(GameManagedDir)\Unity.Burst.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="Unity.Mathematics"><HintPath>$(GameManagedDir)\Unity.Mathematics.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Services.Core"><HintPath>$(GameManagedDir)\Unity.Services.Core.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Services.Core.Internal"><HintPath>$(GameManagedDir)\Unity.Services.Core.Internal.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Services.Core.Configuration"><HintPath>$(GameManagedDir)\Unity.Services.Core.Configuration.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Services.Authentication"><HintPath>Dependencies\Unity.Services.Authentication.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Services.QoS"><HintPath>Dependencies\Unity.Services.QoS.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Services.Relay"><HintPath>Dependencies\Unity.Services.Relay.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="Unity.Networking.Transport"><HintPath>Dependencies\Unity.Networking.Transport.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <!-- Test-only build: dotnet build -c LocalTest. Adds the 127.0.0.1 transport
+       and the LOCAL HOST / LOCAL JOIN buttons. Release (the public build) never
+       compiles them; NetworkPredictionChecks verifies their absence. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'LocalTest'">
+    <Optimize>true</Optimize>
+    <DefineConstants>$(DefineConstants);BLOODLINK_LOCAL_TEST</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'LocalTest'">
+    <Compile Include="Networking/LoopbackTransport.cs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="LiteNetLib" Version="2.1.4" />
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Publicize the exact assemblies shipped by the installed game. This keeps
+         the compile-time API aligned with the runtime assembly the mod loads. -->
+    <Publicize Include="Assembly-CSharp" PublicizeTarget="All" PublicizeCompilerGenerated="false" IncludeOriginalAttributesAttribute="false" Strip="false" />
   </ItemGroup>
 </Project>
 

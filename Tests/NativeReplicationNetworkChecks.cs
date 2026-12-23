@@ -11,8 +11,7 @@ internal static partial class Program
 {
     private static void NativeReplicationNetworkSession()
     {
-        int port;
-        using (var probe = new UdpClient(0)) port = ((IPEndPoint)probe.Client.LocalEndPoint).Port;
+        var port = SessionLink.FreePort();
         using (var host = new NetworkService())
         using (var first = new NetworkService())
         using (var second = new NetworkService())
@@ -60,13 +59,13 @@ internal static partial class Program
                 else if (type == MessageType.ItemRequest)
                 {
                     var item = ItemStateCodec.Decode(payload); item.ActorId = sender; item.OwnerId = item.Action == ItemAction.PickUp ? sender : 0;
-                    item.Revision++;
+                    item.TransitionRevision = ++item.Revision;
                     host.BroadcastReliable(MessageType.ItemState, ItemStateCodec.Encode(item));
                 }
                 else if (type == MessageType.DamageRequest)
                 {
                     var native = DamageRequestCodec.Decode(payload);
-                    host.BroadcastReliable(MessageType.EnemyDamageState, EnemyDamageStateCodec.Encode(new EnemyDamageState {
+                    host.BroadcastReliable(MessageType.EnemyDamageState, EnemyDamageStateCodec.Encode(new EnemyDamageState { Scene = "Level 1-1",
                         NetworkId = 7, StableKey = native.StableKey, EnemyType = native.EnemyType, Frame = native.RequestSequence,
                         Rotation = Quaternion.identity, HealthBefore = 100, Health = 80, ImpactPayload = payload }));
                 }
@@ -114,10 +113,10 @@ internal static partial class Program
             Assert(firstObject.OwnerId == 3 && secondObject.OwnerId == 3,
                 "environmental object destruction is delivered from either client to the entire session");
 
-            var item = new ItemState { Sequence = 1, Scene = "Level 1-1", Path = "0:World/0:Skull", Action = ItemAction.PickUp };
+            var item = new ItemState { Sequence = 1, Scene = "Level 1-1", Path = "0:World/0:Skull", OwnerId = 2, Action = ItemAction.PickUp };
             first.SendToHost(MessageType.ItemRequest, ItemStateCodec.Encode(item));
             until(() => firstItem != null && secondItem != null && firstItem.OwnerId == 2 && secondItem.OwnerId == 2);
-            item.Sequence = 2; item.Action = ItemAction.PutDown; item.ParentPath = "0:World/0:Altar";
+            item.Sequence = 2; item.Action = ItemAction.PutDown; item.OwnerId = 0; item.ParentPath = "0:World/0:Altar";
             first.SendToHost(MessageType.ItemRequest, ItemStateCodec.Encode(item));
             until(() => firstItem.Action == ItemAction.PutDown && secondItem.Action == ItemAction.PutDown);
             Assert(firstItem.ParentPath == secondItem.ParentPath && secondItem.ActorId == 2 && secondItem.OwnerId == 0,

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><AssemblyName>Bloodlink.SessionChecks</AssemblyName><EnableDefaultCompileItems>false</EnableDefaultCompileItems><NoWarn>$(NoWarn);MSB3277;CS1701;CS1702</NoWarn>
+    <Game>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL</Game><Managed>$(Game)\ULTRAKILL_Data\Managed</Managed></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SessionChecks.cs" /><Compile Include="SessionLink.cs" /><Compile Include="CheckpointAndCombatInteractionChecks.cs" /><Compile Include="LevelReadinessRegressionChecks.cs" />
+    <Compile Include="NativeReplicationNetworkChecks.cs" /><Compile Include="NativeTerminalProtocolChecks.cs" /><Compile Include="ProgressionIntegrityChecks.cs" /><Compile Include="RespawnAndEnemyAnimationRegressionChecks.cs" />
+    <Compile Include="SynchronizationDomainRegressionChecks.cs" /><Compile Include="SynchronizationRegressionChecks.cs" /><Compile Include="ButtonClickOnlyChecks.cs" /><Compile Include="FriendlyFireChecks.cs" /><Compile Include="PlayerVitalsChecks.cs" />
+    <Reference Include="ULTRAKILL.Bloodlink"><HintPath>..\bin\Release\netstandard2.1\ULTRAKILL.Bloodlink.dll</HintPath></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(Managed)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(Managed)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(Managed)\UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Facepunch.Steamworks.Win64"><HintPath>$(Managed)\Facepunch.Steamworks.Win64.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

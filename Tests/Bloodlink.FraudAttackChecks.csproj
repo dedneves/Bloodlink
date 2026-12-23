@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <CoreDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\BepInEx\core</CoreDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="FraudAttackChecks.cs" />
+    <Compile Include="../Networking/AttackRevisionWindow.cs" />
+    <Compile Include="../Networking/EnemyProjectileParryCodec.cs" />
+    <Compile Include="../Networking/NetworkMessage.cs" />
+    <Reference Include="UnityEngine.CoreModule"><HintPath>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\ULTRAKILL_Data\Managed\UnityEngine.CoreModule.dll</HintPath></Reference>
+    <Compile Include="../Networking/FraudBeamHistory.cs" Link="FraudBeamHistory.cs" />
+    <Compile Include="../Networking/EffectHierarchyLayout.cs" Link="EffectHierarchyLayout.cs" />
+    <Compile Include="../Networking/FraudAttackCodec.cs" Link="FraudAttackCodec.cs" />
+    <Compile Include="../Networking/FraudAttackSnapshot.cs" Link="FraudAttackSnapshot.cs" />
+    <Compile Include="../Enemies/FraudInstantiationInstructions.cs" Link="FraudInstantiationInstructions.cs" />
+    <Reference Include="0Harmony"><HintPath>$(CoreDir)\0Harmony.dll</HintPath></Reference>
+    <Reference Include="MonoMod.Utils"><HintPath>$(CoreDir)\MonoMod.Utils.dll</HintPath></Reference>
+    <Reference Include="Mono.Cecil"><HintPath>$(CoreDir)\Mono.Cecil.dll</HintPath></Reference>
+      <Compile Include="../Networking/NativeEnemyEffectKind.cs" />
+  </ItemGroup>
+</Project>

@@ -27,6 +27,45 @@ namespace ULTRAKILL.Bloodlink.Networking
             return objectName.Length > 0;
         }
 
+        // Rooms restored by a CheckPoint are clones. SceneObjectIdentity gives them the
+        // template's path plus this virtual segment, on every peer. It is an address
+        // like any other: codecs that accepted only "ordinal:name" segments silently
+        // dropped arenas, waves, mechanisms, secrets and bonuses of every restored room.
+        internal const string CheckpointLivePrefix = "@bloodlink-checkpoint-live[";
+
+        public static string EncodeCheckpointLiveSegment(uint checkpointKey, int roomIndex)
+        {
+            if (roomIndex < 0) throw new ArgumentOutOfRangeException(nameof(roomIndex));
+            return CheckpointLivePrefix + checkpointKey.ToString("X8", CultureInfo.InvariantCulture) + ":" +
+                roomIndex.ToString(CultureInfo.InvariantCulture) + "]";
+        }
+
+        public static bool IsCheckpointLiveSegment(string segment)
+        {
+            if (segment == null || !segment.StartsWith(CheckpointLivePrefix, StringComparison.Ordinal) || segment[segment.Length - 1] != ']') return false;
+            int start = CheckpointLivePrefix.Length, colon = start + 8;
+            if (segment.Length < colon + 3 || segment[colon] != ':') return false;
+            for (int i = start; i < colon; i++)
+                if (!(segment[i] >= '0' && segment[i] <= '9' || segment[i] >= 'A' && segment[i] <= 'F')) return false;
+            int digits = segment.Length - 1 - (colon + 1);
+            if (digits < 1 || digits > 5) return false;
+            for (int i = colon + 1; i < segment.Length - 1; i++) if (segment[i] < '0' || segment[i] > '9') return false;
+            return true;
+        }
+
+        // The single definition of an addressable object path, shared by every codec.
+        public static bool IsAddressablePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            bool first = true;
+            foreach (var segment in path.Split('/'))
+            {
+                if (!TryDecodeSegment(segment, out _, out _) && (first || !IsCheckpointLiveSegment(segment))) return false;
+                first = false;
+            }
+            return true;
+        }
+
         public static int GetSameNameOrdinal(IList<string> siblingNames, int absoluteIndex)
         {
             if (siblingNames == null || absoluteIndex < 0 || absoluteIndex >= siblingNames.Count) return -1;

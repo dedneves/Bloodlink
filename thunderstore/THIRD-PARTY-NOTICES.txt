@@ -1,0 +1,7 @@
+BLOODLINK Steam Edition 0.138.0
+
+This package distributes only the Bloodlink plugin and its package documentation/configuration.
+Facepunch.Steamworks, steam_api64, Unity, BepInEx and Harmony are supplied by the game or the declared BepInEx dependency, not redistributed by this package.
+
+BLOODLINK is not affiliated with or endorsed by Valve, Facepunch, New Blood Interactive or the ULTRAKILL developers.
+

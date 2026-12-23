@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using ULTRAKILL.Bloodlink.Combat;
@@ -15,6 +15,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
         public uint NetworkId;
         public uint StableKey;
         public EnemyType Type;
+        public uint ArchetypeKey;
         public Vector3 Position;
         public Quaternion Rotation;
         public float Health;
@@ -27,20 +28,25 @@ namespace ULTRAKILL.Bloodlink.Enemies
         public float AnimationNormalizedTime;
         public float AnimationSpeed = 1f;
         public EnemyAnimatorParameter[] AnimationParameters;
+        public EnemyAnimatorState[] AnimationLayers;
+        public EnemyBossPose[] BossPoses;
         public float ReceivedAt;
         public bool HasKinematics;
         public bool HasAnimation;
         public uint Frame;
     }
 
-    public sealed class EnemySyncRegistry
+    public sealed partial class EnemySyncRegistry
     {
         private static EnemyIdentifier applyingAuthoritativeHealthTarget;
+        private static bool authoritativeDeathAllowed;
         internal static bool IsReplayingAuthoritativeDamage => (object)applyingAuthoritativeHealthTarget != null;
         internal static bool IsApplyingAuthoritativeHealthFor(EnemyIdentifier enemy)
         {
             return enemy != null && applyingAuthoritativeHealthTarget == enemy;
         }
+        internal static bool CanApplyAuthoritativeDeathFor(EnemyIdentifier enemy) =>
+            IsApplyingAuthoritativeHealthFor(enemy) && authoritativeDeathAllowed;
 
         private const int EnemiesPerDatagram = 2;
         // Pose/animation updates run at 20 Hz, while hierarchy discovery is
@@ -54,12 +60,15 @@ namespace ULTRAKILL.Bloodlink.Enemies
         private readonly Dictionary<uint, uint> appliedHealthFrameByEnemy = new Dictionary<uint, uint>();
         private readonly Dictionary<uint, uint> latestDamageFrameByEnemy = new Dictionary<uint, uint>();
         private readonly Dictionary<uint, uint> appliedDamageFrameByEnemy = new Dictionary<uint, uint>();
+        private readonly Dictionary<uint, EnemyImpactQueue<EnemyWireState>> pendingImpacts = new Dictionary<uint, EnemyImpactQueue<EnemyWireState>>();
         private readonly Dictionary<uint, EnemyWireState> latestDamageStates = new Dictionary<uint, EnemyWireState>();
         private readonly Dictionary<uint, float> unresolvedAgeByEnemy = new Dictionary<uint, float>();
         private readonly Dictionary<uint, float> nextReplicaAttempt = new Dictionary<uint, float>();
         private readonly Dictionary<uint, float> absentSinceByEnemy = new Dictionary<uint, float>();
         private readonly Dictionary<uint, uint> stableKeyByEnemyId = new Dictionary<uint, uint>();
         private readonly Dictionary<uint, EnemyType> enemyTypeById = new Dictionary<uint, EnemyType>();
+        private readonly Dictionary<uint, uint> archetypeByEnemyId = new Dictionary<uint, uint>();
+        private readonly HashSet<uint> publishedDeaths = new HashSet<uint>();
         private readonly HashSet<uint> despawnedNetworkIds = new HashSet<uint>();
         private readonly HashSet<EnemyIdentifier> presentHostEnemies = new HashSet<EnemyIdentifier>();
         private readonly List<EnemyWireState> snapshotStates = new List<EnemyWireState>(64);
@@ -70,6 +79,25 @@ namespace ULTRAKILL.Bloodlink.Enemies
         private EnemyIdentifier[] cachedHostEnemies = new EnemyIdentifier[0];
         private EnemyIdentifier[] cachedLocalEnemyCandidates = new EnemyIdentifier[0];
         private float nextLocalEnemyScanTime;
+        private int localCandidateGeneration, localSuppressionGeneration = -1;
+        private readonly Dictionary<ulong, List<EnemyIdentifier>> localIdentityIndex = new Dictionary<ulong, List<EnemyIdentifier>>();
+        private readonly List<EnemyIdentifier> candidateScratch = new List<EnemyIdentifier>(128);
+        private readonly HashSet<EnemyIdentifier> hostCandidateScratch = new HashSet<EnemyIdentifier>();
+        private readonly List<EnemyAnimatorParameter> parameterScratch = new List<EnemyAnimatorParameter>(16);
+        internal void NoteEnemyActivation(EnemyIdentifier enemy)
+        {
+            if (enemy == null || enemy.gameObject.scene != SceneManager.GetActiveScene()) return;
+            // Defer all work to the existing tick, after native OnEnable completes.
+            ULTRAKILL.Bloodlink.Core.SceneQuery.Invalidate<EnemyIdentifier>();
+            nextLocalEnemyScanTime = nextHostEnemyScanTime = 0f;
+        }
+        internal void InvalidateSceneCandidates()
+        {
+            ULTRAKILL.Bloodlink.Core.SceneQuery.Invalidate<EnemyIdentifier>();
+            nextLocalEnemyScanTime = nextHostEnemyScanTime = 0f;
+        }
+        private static ulong IdentityIndexKey(uint key, EnemyType type) => ((ulong)key << 32) | (uint)type;
+
         private uint nextId = 1;
         private uint frame;
         private float hostSnapshotTimer;
@@ -99,9 +127,12 @@ namespace ULTRAKILL.Bloodlink.Enemies
         public EnemyIdentifier ResolveDamageTarget(uint id, uint key, int type, Vector3 position)
         {
             var mapped = Find(id);
-            if (IsLiveDamageTarget(mapped, type) && (key == 0 || EnemyIdentityKey.For(mapped.transform) == key ||
-                (mapped.transform.position - position).sqrMagnitude <= 144f)) return mapped;
-            var candidates = cachedHostEnemies.Length > 0 ? cachedHostEnemies : UnityEngine.Object.FindObjectsOfType<EnemyIdentifier>();
+            // The host-issued ID already identifies this entity in the current
+            // world epoch. Boss teleports and runtime prefab paths can differ by
+            // much more than 12m before a reliable hit arrives. Spatial matching
+            // must only resolve unknown IDs, never veto a known live target.
+            if (IsLiveDamageTarget(mapped, type)) return mapped;
+            var candidates = cachedHostEnemies.Length > 0 ? cachedHostEnemies : ULTRAKILL.Bloodlink.Core.SceneQuery.Find<EnemyIdentifier>();
             var result = ResolveDamageCandidate(candidates, key, type, position);
             if (result != null) return result;
             // A hit can precede periodic discovery immediately after a wave spawns.
@@ -109,7 +140,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
             if (Time.unscaledTime >= nextHostEnemyScanTime)
             {
                 cachedHostEnemies = CaptureHostEnemyCandidates();
-                nextHostEnemyScanTime = Time.unscaledTime + 0.2f;
+                nextHostEnemyScanTime = Time.unscaledTime + 1f;
                 return ResolveDamageCandidate(cachedHostEnemies, key, type, position);
             }
             return null;
@@ -140,7 +171,11 @@ namespace ULTRAKILL.Bloodlink.Enemies
 
         public void ResetForLevel()
         {
+            ClearVisualBindings();
+            localIdentityIndex.Clear(); candidateScratch.Clear(); hostCandidateScratch.Clear(); parameterScratch.Clear();
+            localCandidateGeneration = 0; localSuppressionGeneration = -1;
             idsByEnemy.Clear();
+            animatorBindings.Clear();
             enemiesById.Clear();
             latestRemoteStates.Clear();
             latestFrameByEnemy.Clear();
@@ -149,20 +184,24 @@ namespace ULTRAKILL.Bloodlink.Enemies
             latestDamageFrameByEnemy.Clear();
             appliedDamageFrameByEnemy.Clear();
             latestDamageStates.Clear();
+            pendingImpacts.Clear();
             unresolvedAgeByEnemy.Clear();
             nextReplicaAttempt.Clear();
             absentSinceByEnemy.Clear();
             stableKeyByEnemyId.Clear();
-            enemyTypeById.Clear();
+            enemyTypeById.Clear(); archetypeByEnemyId.Clear();
             despawnedNetworkIds.Clear();
+            publishedDeaths.Clear();
             presentHostEnemies.Clear();
-            snapshotStates.Clear();
+            snapshotStates.Clear(); snapshotCount = 0;
+            captureIndex = -1; captureRoster = new EnemyIdentifier[0]; replicas.Clear();
             destroyedIdsScratch.Clear();
             missingIdsScratch.Clear();
             destroyedReferencesScratch.Clear();
             trackedKeysScratch.Clear();
             cachedHostEnemies = new EnemyIdentifier[0];
             cachedLocalEnemyCandidates = new EnemyIdentifier[0];
+            nextDestroyedPrune = 0f;
             nextLocalEnemyScanTime = 0f;
             nextId = 1;
             frame = 0;
@@ -187,20 +226,32 @@ namespace ULTRAKILL.Bloodlink.Enemies
 
         public void Update(NetworkService network, float deltaTime)
         {
-            if (!network.IsHost) PruneDestroyed();
+            if (!network.IsConnected && (visualBindings.Count != 0 || remoteVisuals.Count != 0)) ClearVisualBindings();
+            if (!network.IsHost && Time.unscaledTime >= nextDestroyedPrune)
+            {
+                nextDestroyedPrune = Time.unscaledTime + .25f;
+                PruneDestroyed();
+            }
             if (network.IsHost)
             {
                 if (!network.IsConnected || network.Players.Count <= 1) { hostSnapshotTimer = 0f; return; }
                 hostSnapshotTimer += Mathf.Max(0f, deltaTime);
-                if (hostSnapshotTimer >= HostUpdateInterval)
+                if (captureIndex < 0 && hostSnapshotTimer >= HostUpdateInterval)
                 {
                     hostSnapshotTimer %= HostUpdateInterval;
                     if (Time.unscaledTime >= nextHostEnemyScanTime)
                     {
-                        cachedHostEnemies = CaptureHostEnemyCandidates();
-                        nextHostEnemyScanTime = Time.unscaledTime + 0.2f;
+                        // Deferred (null) when another native scan already ran
+                        // this frame: keep the previous roster one more tick.
+                        var captured = CaptureHostEnemyCandidates(true);
+                        if (captured != null)
+                        {
+                            cachedHostEnemies = captured;
+                            nextHostEnemyScanTime = Time.unscaledTime + 1f;
+                        }
                     }
-                    BroadcastSnapshots(network, cachedHostEnemies);
+                    captureRoster = cachedHostEnemies; captureIndex = 0;
+                    presentHostEnemies.Clear();
                     if (network.SceneSnapshotSyncReady && Time.unscaledTime >= nextPresenceAt)
                     {
                         nextPresenceAt = Time.unscaledTime + 2f;
@@ -211,15 +262,40 @@ namespace ULTRAKILL.Bloodlink.Enemies
                             EnemyPresenceCodec.Encode(SceneManager.GetActiveScene().name, present.ToArray(), frame));
                     }
                 }
+                if (captureIndex >= 0) BroadcastSnapshots(network, deltaTime);
             }
-            else if (network.IsConnected) ApplyRemoteStates(deltaTime);
+            else if (network.IsConnected && network.SceneSnapshotSyncReady)
+            {
+                // Also run when there are no host states: local room activation
+                // may have awakened authored enemies the host has not spawned.
+                var localCandidates = GetLocalEnemyCandidates(true);
+                if (localSuppressionGeneration != localCandidateGeneration)
+                {
+                    localSuppressionGeneration = localCandidateGeneration;
+                    foreach (var candidate in localCandidates)
+                    {
+                        if (candidate == null || candidate.dead || !candidate.gameObject.activeInHierarchy || idsByEnemy.ContainsKey(candidate)) continue;
+                        var authority = candidate.GetComponent<EnemyReplicaAuthority>();
+                        if (authority == null) authority = candidate.gameObject.AddComponent<EnemyReplicaAuthority>();
+                        authority.Activate();
+                        var pending = candidate.GetComponent<PendingEnemyPresentation>();
+                        if (pending == null) { pending = candidate.gameObject.AddComponent<PendingEnemyPresentation>(); pending.Hide(candidate); }
+                        // Hidden again: the next binding has to confirm it, not reuse the old one.
+                        replicas.Remove(candidate);
+                    }
+                }
+                ApplyRemoteStates(deltaTime);
+            }
         }
 
-        private EnemyIdentifier[] CaptureHostEnemyCandidates()
+        private EnemyIdentifier[] CaptureHostEnemyCandidates(bool periodic = false)
         {
+            EnemyIdentifier[] active;
+            if (!periodic) active = ULTRAKILL.Bloodlink.Core.SceneQuery.Find<EnemyIdentifier>();
+            else if (!ULTRAKILL.Bloodlink.Core.SceneQuery.TryFindPeriodic(false, out active)) return null;
             var scene = SceneManager.GetActiveScene();
-            var result = new HashSet<EnemyIdentifier>();
-            var active = UnityEngine.Object.FindObjectsOfType<EnemyIdentifier>();
+            var result = hostCandidateScratch;
+            result.Clear();
             for (var i = 0; i < active.Length; i++)
             {
                 var enemy = active[i];
@@ -230,8 +306,8 @@ namespace ULTRAKILL.Bloodlink.Enemies
             // windows so one inactive frame cannot be mistaken for a despawn.
             foreach (var enemy in idsByEnemy.Keys)
             {
-                if (enemy == null || enemy.gameObject.scene != scene || !enemy.gameObject.scene.isLoaded ||
-                    enemy.gameObject.activeInHierarchy) continue;
+                // Tracked and alive means present, active or not (result is a set).
+                if (enemy == null || enemy.gameObject.scene != scene || !enemy.gameObject.scene.isLoaded) continue;
                 result.Add(enemy);
             }
             var snapshot = new EnemyIdentifier[result.Count];
@@ -243,10 +319,12 @@ namespace ULTRAKILL.Bloodlink.Enemies
             Vector3 position, Quaternion rotation, float health, bool dead, float healthBefore, byte[] impact)
         {
             if (network == null || !network.IsHost || id == 0) return;
+            if (!ValidVector(position) || !ValidRotation(rotation)) return;
             unchecked { frame++; }
             if (frame == 0) frame = 1;
-            network.BroadcastReliable(MessageType.EnemyDamageState, EnemyDamageStateCodec.Encode(new EnemyDamageState
+            var payload = EnemyDamageStateCodec.Encode(new EnemyDamageState
             {
+                Scene = SceneManager.GetActiveScene().name,
                 NetworkId = id,
                 Frame = frame,
                 StableKey = stableKey,
@@ -254,8 +332,12 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 Position = position,
                 Rotation = rotation,
                 Health = health,
-                Dead = dead, HealthBefore = healthBefore, ImpactPayload = impact
-            }));
+                Dead = dead,
+                HealthBefore = healthBefore,
+                ImpactPayload = impact
+            });
+            network.BroadcastReliable(MessageType.EnemyDamageState, payload);
+            if (dead) publishedDeaths.Add(id);
         }
 
         public void SendFullSnapshotToPlayer(NetworkService network, uint playerId)
@@ -264,57 +346,77 @@ namespace ULTRAKILL.Bloodlink.Enemies
             // Reuse the host's recent scene scan when available instead of rescanning on the
             // peer-ready callback. If the join precedes the first network scan, capture once.
             var all = CaptureHostEnemyCandidates();
-            var states = new List<EnemyWireState>(all.Length);
+            snapshotCount = 0;
             foreach (var enemy in all)
             {
                 if (enemy == null) continue;
-                uint id;
-                if (!idsByEnemy.TryGetValue(enemy, out id))
-                {
-                    id = nextId++;
-                    TrackEnemy(enemy, id);
-                }
+                uint id = EnsureNetworkId(enemy);
                 enemy.ForceGetHealth();
-                if (!ValidVector(enemy.transform.position) || enemy.transform.position.sqrMagnitude > 100000f * 100000f ||
-                    !ValidRotation(enemy.transform.rotation) || !Finite(enemy.health)) continue;
-                states.Add(new EnemyWireState
-                {
-                    NetworkId = id,
-                    StableKey = EnemyIdentityKey.For(enemy.transform),
-                    Type = enemy.enemyType,
-                    Position = enemy.transform.position,
-                    Rotation = enemy.transform.rotation,
-                    Health = enemy.health,
-                    Dead = enemy.dead || enemy.health <= 0f,
-                    Active = enemy.gameObject.activeInHierarchy,
-                    Velocity = CaptureVelocity(enemy),
-                    HasKinematics = true,
-                    AnimationStateHash = CaptureAnimation(enemy, out var fullSnapshotAnimationTime),
-                    AnimationNormalizedTime = fullSnapshotAnimationTime,
-                    HasAnimation = true,
-                    AnimationParameters = CaptureAnimationParameters(enemy),
-                    AnimationSpeed = CaptureAnimationSpeed(enemy),
-                    Frame = frame
-                });
+                CaptureVisual(network, enemy, id, playerId);
+                CaptureHostState(enemy, id);
             }
+            SendHostStates(payload => network.SendToPlayer(playerId, MessageType.EnemySnapshot, payload));
+        }
 
-            for (var start = 0; start < states.Count; start += EnemiesPerDatagram)
+        // The states of one broadcast, reused by the next: twenty broadcasts per
+        // second of every enemy are encoded on the spot and never kept.
+        private int snapshotCount;
+        private readonly MemoryStream snapshotStream = new MemoryStream(4096);
+        private BinaryWriter snapshotWriter;
+        private void CaptureHostState(EnemyIdentifier enemy, uint id)
+        {
+            var target = enemy.transform;
+            var position = target.position;
+            var rotation = target.rotation;
+            var velocity = CaptureVelocity(enemy);
+            var health = Mathf.Clamp(enemy.health, 0f, 100000f);
+            var animationHash = CaptureAnimation(enemy, out var animationTime);
+            // A Unity enemy can briefly expose NaN values while dying,
+            // spawning, or leaving a NavMesh. One invalid record poisons the
+            // entire UDP batch, so omit that entity until its next valid tick.
+            if (!ValidVector(position) || position.sqrMagnitude > 100000f * 100000f ||
+                !ValidRotation(rotation) || !Finite(health) || health < 0f || health > 100000f)
+                return;
+            if (!ValidVector(velocity)) velocity = Vector3.zero;
+            if (!Finite(animationTime) || animationTime < 0f) animationTime = 0f;
+            if (snapshotCount == snapshotStates.Count) snapshotStates.Add(new EnemyWireState());
+            var state = snapshotStates[snapshotCount++];
+            state.NetworkId = id;
+            stableKeyByEnemyId.TryGetValue(id, out state.StableKey);
+            if (!enemyTypeById.TryGetValue(id, out state.Type)) state.Type = enemy.enemyType;
+            if (!archetypeByEnemyId.TryGetValue(id, out state.ArchetypeKey)) archetypeByEnemyId[id] = state.ArchetypeKey = EnemyArchetypeKey.ForName(enemy.name);
+            state.Position = position; state.Rotation = rotation;
+            state.Health = health; state.Dead = enemy.dead; state.Active = enemy.gameObject.activeInHierarchy;
+            state.Velocity = velocity; state.HasKinematics = true;
+            state.AnimationStateHash = animationHash; state.AnimationNormalizedTime = Mathf.Min(animationTime, .999999f); state.HasAnimation = true;
+            state.AnimationParameters = CaptureAnimationParameters(enemy);
+            state.AnimationLayers = CaptureLayers(enemy);
+            state.BossPoses = VisualBinding(enemy).CaptureBossPoses();
+            state.AnimationSpeed = CaptureAnimationSpeed(enemy);
+            state.Frame = frame;
+        }
+        private void SendHostStates(Action<byte[]> send)
+        {
+            if (snapshotCount == 0) return;
+            if (snapshotWriter == null) snapshotWriter = new BinaryWriter(snapshotStream);
+            var scene = SceneManager.GetActiveScene().name;
+            for (var start = 0; start < snapshotCount; start += EnemiesPerDatagram)
             {
-                var count = Math.Min(EnemiesPerDatagram, states.Count - start);
-                using (var stream = new MemoryStream(8 + count * 66))
-                using (var writer = new BinaryWriter(stream))
-                {
-                    writer.Write(frame);
-                    writer.Write((byte)count);
-                    for (var i = 0; i < count; i++) WriteState(writer, states[start + i]);
-                    network.SendToPlayer(playerId, MessageType.EnemySnapshot, stream.ToArray());
-                }
+                var count = Math.Min(EnemiesPerDatagram, snapshotCount - start);
+                snapshotStream.SetLength(0);
+                snapshotWriter.Write(scene);
+                snapshotWriter.Write(frame);
+                snapshotWriter.Write((byte)count);
+                for (var i = 0; i < count; i++) WriteState(snapshotWriter, snapshotStates[start + i]);
+                send(snapshotStream.ToArray());
             }
+            snapshotCount = 0;
         }
 
         public void ReceiveDamageState(byte[] payload)
         {
             var received = EnemyDamageStateCodec.Decode(payload);
+            if (!SceneObjectIdentity.IsCurrentScene(received.Scene)) return;
             if (despawnedNetworkIds.Contains(received.NetworkId)) return;
             var enemyType = (EnemyType)received.EnemyType;
             if (!Enum.IsDefined(typeof(EnemyType), enemyType)) throw new InvalidDataException("Invalid enemy type in authoritative damage state.");
@@ -332,8 +434,18 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 Position = received.Position,
                 Rotation = received.Rotation,
                 Health = received.Health,
-                Dead = received.Dead, HealthBefore = received.HealthBefore, ImpactPayload = received.ImpactPayload
+                Dead = received.Dead,
+                HealthBefore = received.HealthBefore,
+                ImpactPayload = received.ImpactPayload
             };
+            // Reliable impacts are events, not snapshots. A newer pose/health
+            // packet must never discard the blood or limb hit of an earlier shot.
+            if (state.ImpactPayload != null && state.ImpactPayload.Length > 0)
+            {
+                if (!pendingImpacts.TryGetValue(state.NetworkId, out var impacts))
+                    pendingImpacts[state.NetworkId] = impacts = new EnemyImpactQueue<EnemyWireState>();
+                impacts.Enqueue(state);
+            }
             latestDamageFrameByEnemy[state.NetworkId] = state.Frame;
             latestDamageStates[state.NetworkId] = state;
             EnemyWireState latestSnapshot;
@@ -346,80 +458,55 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 latestRemoteStates[state.NetworkId] = state;
             }
 
+            var plugin = ULTRAKILL.Bloodlink.Core.BloodlinkPlugin.Instance;
+            if (plugin == null || !plugin.Network.SceneSnapshotSyncReady || SceneLoadPatch.BlocksSharedWorldSimulation) return;
             var enemy = ResolveLocalEnemy(state, false, GetLocalEnemyCandidates());
             if (enemy == null) return;
             EnsureReplicaAuthority(enemy);
-            ApplyAuthoritativeHealth(enemy, state);
+            var current = latestSnapshot != null && IsNewer(latestSnapshot.Frame, state.Frame) ? latestSnapshot : state;
+            if (current.Dead) enemy.GetComponent<EnemyReplicaAuthority>()?.ReleaseBodyForDeath();
+            ReplayPendingImpacts(enemy, state.NetworkId, current.Dead);
+            ApplyAuthoritativeHealth(enemy, current);
             appliedDamageFrameByEnemy[state.NetworkId] = state.Frame;
         }
 
-        private void BroadcastSnapshots(NetworkService network, EnemyIdentifier[] all)
+        private Action<byte[]> broadcastSnapshot;
+        private NetworkService broadcastNetwork;
+        // The roster being sampled and how far this cycle got (-1: idle).
+        private EnemyIdentifier[] captureRoster = new EnemyIdentifier[0];
+        private int captureIndex = -1;
+        private void BroadcastSnapshots(NetworkService network, float deltaTime)
         {
-            presentHostEnemies.Clear();
-            snapshotStates.Clear();
-            foreach (var enemy in all)
+            snapshotCount = 0;
+            var all = captureRoster;
+            int end = captureIndex + EnemyStateOrderPolicy.CaptureSlice(all.Length, all.Length - captureIndex, deltaTime, HostUpdateInterval, EnemiesPerDatagram);
+            for (; captureIndex < end; captureIndex++)
             {
+                var enemy = all[captureIndex];
                 if (enemy == null) continue;
                 presentHostEnemies.Add(enemy);
-                uint id;
-                if (!idsByEnemy.TryGetValue(enemy, out id))
-                {
-                    id = nextId++;
-                    TrackEnemy(enemy, id);
-                }
-                uint stableKey;
-                if (!stableKeyByEnemyId.TryGetValue(id, out stableKey)) stableKey = 0;
-                EnemyType trackedType;
-                if (!enemyTypeById.TryGetValue(id, out trackedType)) trackedType = enemy.enemyType;
+                if (!enemy.dead && enemy.GetComponent<GroundEnemyGuard>() == null) enemy.gameObject.AddComponent<GroundEnemyGuard>();
+                uint id = EnsureNetworkId(enemy);
                 enemy.ForceGetHealth();
-                var position = enemy.transform.position;
-                var rotation = enemy.transform.rotation;
-                var velocity = CaptureVelocity(enemy);
-                var health = Mathf.Clamp(enemy.health, 0f, 100000f);
-                var animationHash = CaptureAnimation(enemy, out var animationTime);
-                // A Unity enemy can briefly expose NaN values while dying,
-                // spawning, or leaving a NavMesh. One invalid record poisons the
-                // entire UDP batch, so omit that entity until its next valid tick.
-                if (!ValidVector(position) || position.sqrMagnitude > 100000f * 100000f ||
-                    !ValidRotation(rotation) || !Finite(health) || health < 0f || health > 100000f)
-                    continue;
-                if (!ValidVector(velocity)) velocity = Vector3.zero;
-                if (!Finite(animationTime) || animationTime < 0f || animationTime >= 1f) animationTime = 0f;
-                snapshotStates.Add(new EnemyWireState
+                CaptureVisual(network, enemy, id);
+                if (!enemy.dead) publishedDeaths.Remove(id);
+                else if (!publishedDeaths.Contains(id))
                 {
-                    NetworkId = id,
-                    StableKey = stableKey,
-                    Type = trackedType,
-                    Position = position,
-                    Rotation = rotation,
-                    Health = health,
-                    Dead = enemy.dead || health <= 0f,
-                    Active = enemy.gameObject.activeInHierarchy,
-                    Velocity = velocity,
-                    HasKinematics = true,
-                    AnimationStateHash = animationHash,
-                    AnimationNormalizedTime = animationTime,
-                    HasAnimation = true,
-                    AnimationParameters = CaptureAnimationParameters(enemy),
-                    AnimationSpeed = CaptureAnimationSpeed(enemy),
-                    Frame = frame
-                });
-            }
-
-            for (var start = 0; start < snapshotStates.Count; start += EnemiesPerDatagram)
-            {
-                var count = Math.Min(EnemiesPerDatagram, snapshotStates.Count - start);
-                using (var stream = new MemoryStream(8 + count * 66))
-                using (var writer = new BinaryWriter(stream))
-                {
-                    writer.Write(frame);
-                    writer.Write((byte)count);
-                    for (var i = 0; i < count; i++) WriteState(writer, snapshotStates[start + i]);
-                    network.BroadcastUnreliable(MessageType.EnemySnapshot, stream.ToArray());
+                    WaveIntegrityVerifier.RecordDeath(enemy);
+                    stableKeyByEnemyId.TryGetValue(id, out var stableKey);
+                    if (!enemyTypeById.TryGetValue(id, out var trackedType)) trackedType = enemy.enemyType;
+                    BroadcastNativeDamage(network, id, stableKey, (int)trackedType, enemy.transform.position,
+                        enemy.transform.rotation, 0f, true, 0f, null);
                 }
+                CaptureHostState(enemy, id);
             }
-            PruneMissingHostEnemies(network, presentHostEnemies);
+            if (broadcastSnapshot == null || broadcastNetwork != network)
+            { broadcastNetwork = network; broadcastSnapshot = payload => network.BroadcastUnreliable(MessageType.EnemySnapshot, payload); }
+            SendHostStates(broadcastSnapshot);
             frame++;
+            if (captureIndex < all.Length) return;
+            captureIndex = -1;
+            PruneMissingHostEnemies(network, presentHostEnemies);
         }
 
         public void ReceiveSnapshotBatch(byte[] payload)
@@ -427,6 +514,8 @@ namespace ULTRAKILL.Bloodlink.Enemies
             using (var stream = new MemoryStream(payload, false))
             using (var reader = new BinaryReader(stream))
             {
+                var scene = reader.ReadString();
+                if (scene.Length > 128 || !SceneObjectIdentity.IsCurrentScene(scene)) return;
                 var batchFrame = reader.ReadUInt32();
                 var count = reader.ReadByte();
                 if (count > EnemiesPerDatagram) throw new InvalidDataException("Enemy snapshot batch is too large.");
@@ -458,11 +547,10 @@ namespace ULTRAKILL.Bloodlink.Enemies
             var despawn = EnemyDespawnCodec.Decode(payload);
             if (!despawnedNetworkIds.Add(despawn.NetworkId)) return;
             EnemyIdentifier enemy = Find(despawn.NetworkId);
-            if (enemy != null && ((int)enemy.enemyType != despawn.EnemyType ||
-                EnemyIdentityKey.For(enemy.transform) != despawn.StableKey)) enemy = null;
+            if (enemy != null && (int)enemy.enemyType != despawn.EnemyType) enemy = null;
             if (enemy == null)
             {
-                var matches = UnityEngine.Object.FindObjectsOfType<EnemyIdentifier>();
+                var matches = ULTRAKILL.Bloodlink.Core.SceneQuery.Find<EnemyIdentifier>();
                 for (var i = 0; i < matches.Length; i++)
                 {
                     var candidate = matches[i];
@@ -472,12 +560,22 @@ namespace ULTRAKILL.Bloodlink.Enemies
                     break;
                 }
             }
+            latestRemoteStates.TryGetValue(despawn.NetworkId, out var lastHostState);
             RemoveTrackedEnemy(despawn.NetworkId);
             if (enemy != null)
             {
                 enemy.ForceGetHealth();
                 var preserveCorpse = enemy.dead || enemy.health <= 0f;
-                idsByEnemy.Remove(enemy);
+                idsByEnemy.Remove(enemy); replicas.Remove(enemy);
+                // The host destroys a crashing drone only from Drone.Explode.
+                // Finish the replica's native crash at the host's last pose now
+                // rather than at its own five-second fallback.
+                if (preserveCorpse && IsCrashingReplicaDrone(enemy, out var drone))
+                {
+                    if (lastHostState != null && lastHostState.HasKinematics) enemy.transform.position = lastHostState.Position;
+                    drone.canInterruptCrash = true;
+                    drone.Explode();
+                }
                 // Host despawn ends synchronization ownership; it must not erase a
                 // dead replica's game-authored ragdoll, gore, and corpse animations.
                 if (!preserveCorpse) UnityEngine.Object.Destroy(enemy.gameObject);
@@ -515,26 +613,26 @@ namespace ULTRAKILL.Bloodlink.Enemies
         private void ApplyRemoteStates(float deltaTime, bool allowNearestFallback = true, bool snapToAuthority = false)
         {
             if (latestRemoteStates.Count == 0) return;
-            var candidates = GetLocalEnemyCandidates();
+            var candidates = GetLocalEnemyCandidates(!snapToAuthority);
             foreach (var state in latestRemoteStates.Values)
             {
-                float unresolvedAge;
-                unresolvedAgeByEnemy.TryGetValue(state.NetworkId, out unresolvedAge);
-                unresolvedAge += Mathf.Max(0f, deltaTime);
-                unresolvedAgeByEnemy[state.NetworkId] = unresolvedAge;
-                var enemy = ResolveLocalEnemy(state,
-                    allowNearestFallback && EnemyMatchPolicy.ShouldAllowNearestFallback(state.StableKey, unresolvedAge), candidates);
+                float unresolvedAge = 0f;
+                var enemy = Find(state.NetworkId);
+                if (enemy == null)
+                {
+                    unresolvedAgeByEnemy.TryGetValue(state.NetworkId, out unresolvedAge);
+                    unresolvedAge += Mathf.Max(0f, deltaTime);
+                    unresolvedAgeByEnemy[state.NetworkId] = unresolvedAge;
+                    enemy = ResolveLocalEnemy(state,
+                        allowNearestFallback && EnemyMatchPolicy.ShouldAllowNearestFallback(state.StableKey, unresolvedAge), candidates);
+                }
                 float nextAttempt;
-                var authoredCandidateNearby = false;
-                if (enemy == null && unresolvedAge >= 2f)
-                    foreach (var candidate in candidates)
-                        if (candidate != null && candidate.enemyType == state.Type && !idsByEnemy.ContainsKey(candidate) &&
-                            (candidate.transform.position - state.Position).sqrMagnitude <= 30f * 30f) { authoredCandidateNearby = true; break; }
-                if (enemy == null && !authoredCandidateNearby && allowNearestFallback && unresolvedAge >= 2f &&
-                    (!nextReplicaAttempt.TryGetValue(state.NetworkId, out nextAttempt) || Time.unscaledTime >= nextAttempt))
+                if (enemy == null && allowNearestFallback && unresolvedAge >= 2f &&
+                    (!nextReplicaAttempt.TryGetValue(state.NetworkId, out nextAttempt) || Time.unscaledTime >= nextAttempt) &&
+                    !AuthoredCandidateNearby(state, candidates))
                 {
                     nextReplicaAttempt[state.NetworkId] = Time.unscaledTime + 1f;
-                    enemy = EnemyReplicaFactory.Create(state.Type, state.Position, state.Rotation);
+                    enemy = EnemyReplicaFactory.Create(state.Type, state.ArchetypeKey, state.Position, state.Rotation);
                     if (enemy != null) { TrackEnemy(enemy, state.NetworkId); nextReplicaAttempt.Remove(state.NetworkId); }
                 }
                 if (enemy == null)
@@ -545,21 +643,35 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 resolvedStateCount++;
                 unresolvedAgeByEnemy.Remove(state.NetworkId);
 
-                EnsureReplicaAuthority(enemy);
+                var parts = Replica(enemy);
                 EnemyWireState damageState;
                 var hasDamageState = latestDamageStates.TryGetValue(state.NetworkId, out damageState);
-                var damageOverridesSnapshot = hasDamageState && !IsNewer(state.Frame, damageState.Frame);
-                var authoritativeDead = state.Dead || (hasDamageState && damageState.Dead);
+                var damageOverridesSnapshot = hasDamageState && EnemyStateOrderPolicy.DamageOverridesSnapshot(state.Frame, damageState.Frame);
+                var authoritativeDead = EnemyStateOrderPolicy.IsDead(state.Frame, state.Dead, hasDamageState, hasDamageState ? damageState.Frame : 0, hasDamageState && damageState.Dead);
+                if (authoritativeDead) parts.Authority.ReleaseBodyForDeath();
+                ReplayPendingImpacts(enemy, state.NetworkId, authoritativeDead);
                 if (authoritativeDead)
                 {
-                    var corpseAuthority = enemy.GetComponent<EnemyReplicaAuthority>();
-                    if (corpseAuthority != null) corpseAuthority.ReleaseBodyForDeath();
                     // Let the local game own corpse physics and ragdoll motion. Reapplying
                     // host root transforms every snapshot pins the body upright/frozen.
-                    if (!enemy.dead) ApplyAuthoritativeHealth(enemy, hasDamageState && damageState.Dead ? damageState : state);
+                    var nativeBody = parts.Native;
+                    if (EnemyStateOrderPolicy.NeedsDeathCompletion(true, enemy.dead, nativeBody != null, nativeBody != null && nativeBody.limp))
+                        ApplyAuthoritativeHealth(enemy, damageOverridesSnapshot ? damageState : state);
+                    // Ragdolls keep native physics. Scripted boss/chest outros
+                    // still have an Animator and the host already sends their
+                    // layers after death; do not discard those packets here.
+                    // A live snapshot overtaken by a lethal reliable hit must
+                    // never put the dead model back in an attack animation.
+                    if (nativeBody != null && EnemyAnimationSyncPolicy.SynchronizeDeathAnimator(state.Dead, nativeBody.specialDeath, nativeBody.chestExploding) &&
+                        (!appliedAnimationFrameByEnemy.TryGetValue(state.NetworkId, out var deathAnimationFrame) || deathAnimationFrame != state.Frame))
+                    {
+                        if (ApplyLayers(enemy, state.AnimationLayers, state.Frame, true)) appliedAnimationFrameByEnemy[state.NetworkId] = state.Frame;
+                    }
+                    if (state.Dead && !damageOverridesSnapshot) VisualBinding(enemy).ReceiveBossPoses(state.BossPoses);
+                    FollowCrashingDrone(enemy, state, deltaTime);
                     appliedHealthFrameByEnemy[state.NetworkId] = state.Frame;
                     if (hasDamageState) appliedDamageFrameByEnemy[state.NetworkId] = damageState.Frame;
-                    if (!state.Active && enemy.gameObject.activeSelf) enemy.gameObject.SetActive(false);
+                    if (!damageOverridesSnapshot && !state.Active && enemy.gameObject.activeSelf) enemy.gameObject.SetActive(false);
                     continue;
                 }
                 if (!state.Active)
@@ -583,7 +695,8 @@ namespace ULTRAKILL.Bloodlink.Enemies
                     }
                 }
                 if (enemy.dead) continue;
-                var body = enemy.GetComponent<Rigidbody>();
+                BindVisual(enemy, state);
+                var body = parts.Body;
                 var currentPosition = body != null ? body.position : enemy.transform.position;
                 var targetPosition = state.Position;
                 if (state.HasKinematics)
@@ -597,15 +710,22 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 if (state.HasKinematics)
                 {
                     if (body != null && !body.isKinematic) body.velocity = state.Velocity;
-                    var agent = enemy.GetComponentInChildren<NavMeshAgent>(true);
-                    if (agent != null && agent.enabled && agent.isOnNavMesh) agent.velocity = state.Velocity;
+                    // Replica authority disables navigation; no agent hierarchy
+                    // search or local navigation writes belong in reconciliation.
                 }
                 uint appliedAnimationFrame;
                 if (state.HasAnimation && (!appliedAnimationFrameByEnemy.TryGetValue(state.NetworkId, out appliedAnimationFrame) ||
                     IsNewer(state.Frame, appliedAnimationFrame)))
                 {
-                    ApplyAnimation(enemy, state.AnimationStateHash, state.AnimationNormalizedTime, state.AnimationSpeed, state.AnimationParameters);
-                    appliedAnimationFrameByEnemy[state.NetworkId] = state.Frame;
+                    bool layersApplied = ApplyLayers(enemy, state.AnimationLayers, state.Frame);
+                    if (state.AnimationLayers == null || state.AnimationLayers.Length == 0)
+                        ApplyAnimation(enemy, state.AnimationStateHash, state.AnimationNormalizedTime, state.AnimationSpeed, state.AnimationParameters);
+                    else if (state.AnimationLayers.Length == 1 && state.AnimationLayers[0].Key == 1)
+                        ApplyAnimation(enemy, 0, 0, state.AnimationSpeed, state.AnimationParameters, false);
+                    // An authored phase may activate later in this frame during
+                    // visual projection. Retry that same packet until its rig can
+                    // receive the pose, instead of consuming it while inactive.
+                    if (layersApplied) appliedAnimationFrameByEnemy[state.NetworkId] = state.Frame;
                 }
 
                 uint appliedFrame;
@@ -627,19 +747,55 @@ namespace ULTRAKILL.Bloodlink.Enemies
             }
         }
 
-        private static void ApplyAuthoritativeHealth(EnemyIdentifier enemy, EnemyWireState state)
+        // Drone.Death starts a crash (crashing=true) that is driven entirely by
+        // Drone.FixedUpdate -> ProcessCrashing and ends in Explode on contact
+        // (OnCollisionStay/OnTriggerEnter) or after Invoke("Explode", 5f). The
+        // replica's Drone script stays disabled after death, so the client's
+        // corpse used to hover where it died for up to five seconds while the
+        // host's drone had already rammed the player and exploded. Keep the
+        // crashing replica on the host trajectory until the host destroys it.
+        private static bool IsCrashingReplicaDrone(EnemyIdentifier enemy, out Drone drone)
         {
-            if (state.Dead)
+            drone = enemy != null && (enemy.enemyType == EnemyType.Drone || enemy.enemyType == EnemyType.Virtue) ? enemy.GetComponent<Drone>() : null;
+            return drone != null && drone.crashing && !drone.exploded && enemy.gameObject.activeInHierarchy;
+        }
+        private static void FollowCrashingDrone(EnemyIdentifier enemy, EnemyWireState state, float deltaTime)
+        {
+            if (!state.HasKinematics || !IsCrashingReplicaDrone(enemy, out _)) return;
+            var body = enemy.GetComponent<Rigidbody>();
+            var currentPosition = body != null ? body.position : enemy.transform.position;
+            var targetPosition = state.Position + state.Velocity * Mathf.Clamp(Time.unscaledTime - state.ReceivedAt, 0f, 0.1f);
+            var correction = (targetPosition - currentPosition).sqrMagnitude > 144f ? 1f : 1f - Mathf.Exp(-22f * Mathf.Max(0f, deltaTime));
+            var corrected = Vector3.Lerp(currentPosition, targetPosition, correction);
+            enemy.transform.SetPositionAndRotation(corrected, Quaternion.Slerp(enemy.transform.rotation, state.Rotation, correction));
+            if (body != null) { body.position = corrected; if (!body.isKinematic) body.velocity = state.Velocity; }
+        }
+
+        private void ReplayPendingImpacts(EnemyIdentifier enemy, uint id, bool hostDead)
+        {
+            if (!pendingImpacts.TryGetValue(id, out var impacts)) return;
+            while (enemy != null && impacts.TryDequeue(out var impact))
             {
-                var authority = enemy.GetComponent<EnemyReplicaAuthority>();
-                if (authority != null) authority.ReleaseBodyForDeath();
+                // Dequeue before native callbacks to make replay at most once.
+                ReplayAuthoritativeImpact(enemy, impact, hostDead);
             }
-            if (state.ImpactPayload != null && state.ImpactPayload.Length > 0 && !enemy.dead)
+            pendingImpacts.Remove(id);
+        }
+
+        private static void ReplayAuthoritativeImpact(EnemyIdentifier enemy, EnemyWireState state, bool hostDead)
+        {
+            // A newer living boss phase supersedes an old phase's fatal effects.
+            // Replaying its explosion could dismantle the current living body.
+            if (!EnemyStateOrderPolicy.CanReplayImpact(state.Dead, hostDead)) return;
+            if (state.ImpactPayload != null && state.ImpactPayload.Length > 0)
             {
                 var hit = DamageRequestCodec.Decode(state.ImpactPayload);
-                EnemyHealthSynchronizer.Apply(enemy, state.HealthBefore);
+                var healthBeforeReplay = enemy.health;
+                if (!enemy.dead) EnemyHealthSynchronizer.Apply(enemy, state.HealthBefore);
                 var previous = applyingAuthoritativeHealthTarget;
+                var previousDeathAllowed = authoritativeDeathAllowed;
                 applyingAuthoritativeHealthTarget = enemy;
+                authoritativeDeathAllowed = hostDead;
                 try
                 {
                     enemy.hitter = hit.Hitter;
@@ -647,15 +803,49 @@ namespace ULTRAKILL.Bloodlink.Enemies
                     foreach (var attribute in hit.HitterAttributes)
                         if (Enum.IsDefined(typeof(HitterAttribute), attribute)) enemy.hitterAttributes.Add((HitterAttribute)attribute);
                     var target = string.IsNullOrEmpty(hit.TargetPath) ? null : enemy.transform.Find(hit.TargetPath);
-                    enemy.DeliverDamage(target != null ? target.gameObject : enemy.gameObject, hit.Force, hit.HitPoint,
-                        hit.Multiplier, hit.TryForExplode, hit.CritMultiplier, null, hit.IgnoreDamageMultiplier, hit.FromExplosion);
+                    using (Combat.RemoteStrike.BeginReplay())
+                        enemy.DeliverDamage(target != null ? target.gameObject : enemy.gameObject, hit.Force, hit.HitPoint,
+                            hit.Multiplier, hit.TryForExplode, hit.CritMultiplier, null, hit.IgnoreDamageMultiplier, hit.FromExplosion);
                 }
-                finally { applyingAuthoritativeHealthTarget = previous; }
+                finally
+                {
+                    applyingAuthoritativeHealthTarget = previous;
+                    authoritativeDeathAllowed = previousDeathAllowed;
+                    // Cosmetic replay never rolls back newer host health/phase.
+                    if (enemy != null && !enemy.dead) EnemyHealthSynchronizer.Apply(enemy, healthBeforeReplay);
+                }
                 if (enemy == null) return;
+            }
+        }
+
+        private static void ApplyAuthoritativeHealth(EnemyIdentifier enemy, EnemyWireState state)
+        {
+            if (state.Dead)
+            {
+                var authority = enemy.GetComponent<EnemyReplicaAuthority>();
+                if (authority != null) authority.ReleaseBodyForDeath();
             }
             if (state.Dead)
             {
-                if (!enemy.dead) enemy.InstaKill();
+                var previous = applyingAuthoritativeHealthTarget;
+                var previousDeathAllowed = authoritativeDeathAllowed;
+                applyingAuthoritativeHealthTarget = enemy;
+                authoritativeDeathAllowed = true;
+                try
+                {
+                    if (!enemy.dead) enemy.InstaKill();
+                    // DeliverDamage may commit identity death before the body's
+                    // death callback. InstaKill returns early for a dead identity,
+                    // so complete that body explicitly instead of leaving an
+                    // animated, untouchable enemy in the arena.
+                    if (enemy != null && enemy.dead)
+                    {
+                        var body = enemy.GetComponent<global::Enemy>();
+                        if (EnemyStateOrderPolicy.NeedsDeathCompletion(true, true, body != null, body != null && body.limp))
+                            body.GoLimp();
+                    }
+                }
+                finally { applyingAuthoritativeHealthTarget = previous; authoritativeDeathAllowed = previousDeathAllowed; }
                 return;
             }
             if (enemy.dead) return;
@@ -665,9 +855,11 @@ namespace ULTRAKILL.Bloodlink.Enemies
             if (difference > 0.01f)
             {
                 var previousTarget = applyingAuthoritativeHealthTarget;
+                var previousDeathAllowed = authoritativeDeathAllowed;
                 applyingAuthoritativeHealthTarget = enemy;
+                authoritativeDeathAllowed = false;
                 try { enemy.SimpleDamage(difference); }
-                finally { applyingAuthoritativeHealthTarget = previousTarget; }
+                finally { applyingAuthoritativeHealthTarget = previousTarget; authoritativeDeathAllowed = previousDeathAllowed; }
             }
         }
 
@@ -680,89 +872,76 @@ namespace ULTRAKILL.Bloodlink.Enemies
             return agent.velocity;
         }
 
-        private static int CaptureAnimation(EnemyIdentifier enemy, out float normalizedTime)
+        // What the per-frame pass needs of a bound replica. Looking the same
+        // five components up on every enemy on every frame bought nothing: a
+        // replica keeps them for as long as its authority exists.
+        private sealed class ReplicaParts { internal EnemyReplicaAuthority Authority; internal Rigidbody Body; internal global::Enemy Native; }
+        private readonly Dictionary<EnemyIdentifier, ReplicaParts> replicas = new Dictionary<EnemyIdentifier, ReplicaParts>();
+        private ReplicaParts Replica(EnemyIdentifier enemy)
         {
-            normalizedTime = 0f;
-            var animator = enemy.GetComponentInChildren<Animator>(true);
-            if (animator == null || !animator.isActiveAndEnabled || animator.runtimeAnimatorController == null || animator.layerCount == 0) return 0;
-            var state = animator.IsInTransition(0) ? animator.GetNextAnimatorStateInfo(0) : animator.GetCurrentAnimatorStateInfo(0);
-            normalizedTime = Finite(state.normalizedTime) ? Mathf.Repeat(state.normalizedTime, 1f) : 0f;
-            if (!Finite(normalizedTime) || normalizedTime >= 1f || normalizedTime < 0f) normalizedTime = 0f;
-            return state.fullPathHash;
+            if (replicas.TryGetValue(enemy, out var parts) && parts.Authority != null) return parts;
+            EnsureReplicaAuthority(enemy);
+            if (parts == null) replicas[enemy] = parts = new ReplicaParts();
+            parts.Authority = enemy.GetComponent<EnemyReplicaAuthority>();
+            parts.Body = enemy.GetComponent<Rigidbody>(); parts.Native = enemy.GetComponent<global::Enemy>();
+            return parts;
         }
 
-        private static EnemyAnimatorParameter[] CaptureAnimationParameters(EnemyIdentifier enemy)
+        private bool AuthoredCandidateNearby(EnemyWireState state, EnemyIdentifier[] candidates)
         {
-            var animator = enemy.GetComponentInChildren<Animator>(true);
-            if (animator == null || !animator.isActiveAndEnabled || animator.runtimeAnimatorController == null) return null;
-            var values = new List<EnemyAnimatorParameter>();
-            foreach (var parameter in animator.parameters)
-            {
-                if (values.Count >= EnemyAnimatorParameterCodec.MaximumParameters) break;
-                float value;
-                if (parameter.type == AnimatorControllerParameterType.Float) value = animator.GetFloat(parameter.nameHash);
-                else if (parameter.type == AnimatorControllerParameterType.Int) value = animator.GetInteger(parameter.nameHash);
-                else if (parameter.type == AnimatorControllerParameterType.Bool) value = animator.GetBool(parameter.nameHash) ? 1f : 0f;
-                else continue;
-                if (!Finite(value) || (parameter.type == AnimatorControllerParameterType.Int && value >= 2147483648f)) continue;
-                values.Add(new EnemyAnimatorParameter { Hash = parameter.nameHash, Type = (byte)parameter.type, Value = value });
-            }
-            return values.ToArray();
+            foreach (var candidate in candidates)
+                if (candidate != null && candidate.enemyType == state.Type && !idsByEnemy.ContainsKey(candidate) && (!candidate.dead || state.Dead) &&
+                    (candidate.transform.position - state.Position).sqrMagnitude <= 30f * 30f &&
+                    (state.ArchetypeKey == 0 || EnemyArchetypeKey.ForName(candidate.name) == state.ArchetypeKey)) return true;
+            return false;
         }
 
-        private static float CaptureAnimationSpeed(EnemyIdentifier enemy)
+        private void EnsureReplicaAuthority(EnemyIdentifier enemy)
         {
-            var animator = enemy.GetComponentInChildren<Animator>(true);
-            return animator != null && Finite(animator.speed) ? Mathf.Clamp(animator.speed, 0f, 16f) : 1f;
-        }
-
-        private static void ApplyAnimation(EnemyIdentifier enemy, int stateHash, float normalizedTime, float speed, EnemyAnimatorParameter[] parameters)
-        {
-            if (stateHash == 0) return;
-            var animator = enemy.GetComponentInChildren<Animator>(true);
-            if (animator == null || !animator.isActiveAndEnabled || animator.runtimeAnimatorController == null || animator.layerCount == 0) return;
-            animator.speed = speed;
-            if (parameters != null)
-                foreach (var parameter in parameters)
-                {
-                    if (parameter.Type == 1) animator.SetFloat(parameter.Hash, parameter.Value);
-                    else if (parameter.Type == 3) animator.SetInteger(parameter.Hash, (int)parameter.Value);
-                    else if (parameter.Type == 4) animator.SetBool(parameter.Hash, parameter.Value != 0f);
-                }
-            var current = animator.GetCurrentAnimatorStateInfo(0);
-            var phaseDifference = Mathf.Abs(Mathf.Repeat(current.normalizedTime, 1f) - normalizedTime);
-            phaseDifference = Mathf.Min(phaseDifference, 1f - phaseDifference);
-            if (current.fullPathHash == stateHash && phaseDifference < 0.2f) return;
-            if (!animator.HasState(0, stateHash)) return;
-            animator.Play(stateHash, 0, normalizedTime);
-        }
-
-        private static void EnsureReplicaAuthority(EnemyIdentifier enemy)
-        {
+            enemy.GetComponent<PendingEnemyPresentation>()?.Confirm();
             var authority = enemy.GetComponent<EnemyReplicaAuthority>();
             if (authority == null) authority = enemy.gameObject.AddComponent<EnemyReplicaAuthority>();
             authority.Activate();
+            NativeEnemyEffectResources.Prewarm(enemy);
+            authority.BindVisual(VisualBinding(enemy));
         }
 
-        private EnemyIdentifier[] GetLocalEnemyCandidates()
+        // periodic: the per-frame client tick, which may keep the previous
+        // candidates one more frame when another native scan already ran this
+        // frame (SceneScanGate). Receive/join paths always refresh when due.
+        private EnemyIdentifier[] GetLocalEnemyCandidates(bool periodic = false)
         {
-            if (cachedLocalEnemyCandidates.Length == 0 || Time.unscaledTime >= nextLocalEnemyScanTime)
+            EnemyIdentifier[] all = null;
+            if (Time.unscaledTime >= nextLocalEnemyScanTime &&
+                (!periodic || ULTRAKILL.Bloodlink.Core.SceneQuery.TryFindPeriodic(true, out all)))
             {
                 // Include inactive scene-authored encounter objects. FindObjectsOfType
                 // silently omitted those, which made clients unable to bind a host
                 // snapshot when the encounter had not locally awakened yet.
                 var scene = SceneManager.GetActiveScene();
-                var all = Resources.FindObjectsOfTypeAll<EnemyIdentifier>();
-                var candidates = new List<EnemyIdentifier>(all.Length);
+                if (all == null) all = ULTRAKILL.Bloodlink.Core.SceneQuery.Find<EnemyIdentifier>(true);
+                var candidates = candidateScratch;
+                candidates.Clear();
+                foreach (var bucket in localIdentityIndex.Values) bucket.Clear();
                 for (var i = 0; i < all.Length; i++)
                 {
                     var candidate = all[i];
                     if (candidate == null || !candidate.gameObject.scene.IsValid() ||
-                        !candidate.gameObject.scene.isLoaded || candidate.gameObject.scene != scene) continue;
+                        !candidate.gameObject.scene.isLoaded || candidate.gameObject.scene != scene ||
+                        SceneObjectIdentity.IsCheckpointBackup(candidate.transform)) continue;
                     candidates.Add(candidate);
+                    uint key = EnemyIdentityKey.For(candidate.transform);
+                    if (key != 0)
+                    {
+                        ulong indexKey = IdentityIndexKey(key, candidate.enemyType);
+                        if (!localIdentityIndex.TryGetValue(indexKey, out var bucket))
+                            localIdentityIndex.Add(indexKey, bucket = new List<EnemyIdentifier>(1));
+                        bucket.Add(candidate);
+                    }
                 }
+                unchecked { localCandidateGeneration++; }
                 cachedLocalEnemyCandidates = candidates.ToArray();
-                nextLocalEnemyScanTime = Time.unscaledTime + 0.1f;
+                nextLocalEnemyScanTime = Time.unscaledTime + 0.5f;
             }
             return cachedLocalEnemyCandidates;
         }
@@ -775,15 +954,23 @@ namespace ULTRAKILL.Bloodlink.Enemies
 
             if (state.StableKey != 0)
             {
-                foreach (var candidate in candidates)
-                {
-                    if (candidate == null || candidate.enemyType != state.Type || idsByEnemy.ContainsKey(candidate)) continue;
-                    if (!candidate.gameObject.activeInHierarchy && (candidate.transform.position - state.Position).sqrMagnitude > 250f * 250f) continue;
-                    if (EnemyIdentityKey.For(candidate.transform) == state.StableKey)
+                if (localIdentityIndex.TryGetValue(IdentityIndexKey(state.StableKey, state.Type), out var bucket))
+                    foreach (var candidate in bucket)
                     {
+                        if (candidate == null || candidate.enemyType != state.Type || idsByEnemy.ContainsKey(candidate)) continue;
+                        // Recheck at use time: reparenting/identity priming can
+                        // happen after the index was built within the same tick.
+                        if (EnemyIdentityKey.For(candidate.transform) != state.StableKey) continue;
                         TrackEnemy(candidate, state.NetworkId);
                         return candidate;
                     }
+                // Conservative fallback preserves matches if hierarchy identities
+                // changed after indexing; never hide a valid native candidate.
+                foreach (var candidate in candidates)
+                {
+                    if (candidate == null || candidate.enemyType != state.Type || idsByEnemy.ContainsKey(candidate)) continue;
+                    if (EnemyIdentityKey.For(candidate.transform) != state.StableKey) continue;
+                    TrackEnemy(candidate, state.NetworkId); return candidate;
                 }
             }
 
@@ -796,8 +983,12 @@ namespace ULTRAKILL.Bloodlink.Enemies
             EnemyIdentifier best = null;
             foreach (var candidate in candidates)
             {
-                if (candidate == null || (state.Active && !candidate.gameObject.activeInHierarchy) ||
-                    candidate.enemyType != state.Type || idsByEnemy.ContainsKey(candidate)) continue;
+                // A host health-wave can activate a still-inactive local live
+                // room. Such candidates must remain matchable; backup rooms were
+                // excluded from discovery and are never awakened by fallback.
+                if (candidate == null ||
+                    candidate.enemyType != state.Type || candidate.dead && !state.Dead || idsByEnemy.ContainsKey(candidate) ||
+                    state.ArchetypeKey != 0 && EnemyArchetypeKey.ForName(candidate.name) != state.ArchetypeKey) continue;
                 var distance = (candidate.transform.position - state.Position).sqrMagnitude;
                 if (distance < bestDistance)
                 {
@@ -812,6 +1003,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
             return best;
         }
 
+        private float nextDestroyedPrune;
         private void PruneDestroyed()
         {
             destroyedIdsScratch.Clear();
@@ -821,7 +1013,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
 
             destroyedReferencesScratch.Clear();
             foreach (var pair in idsByEnemy) if (pair.Key == null) destroyedReferencesScratch.Add(pair.Key);
-            for (var i = 0; i < destroyedReferencesScratch.Count; i++) idsByEnemy.Remove(destroyedReferencesScratch[i]);
+            for (var i = 0; i < destroyedReferencesScratch.Count; i++) { RemoveVisualBinding(destroyedReferencesScratch[i]); animatorBindings.Remove(destroyedReferencesScratch[i]); replicas.Remove(destroyedReferencesScratch[i]); idsByEnemy.Remove(destroyedReferencesScratch[i]); }
             destroyedReferencesScratch.Clear();
         }
 
@@ -835,6 +1027,15 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 if (pair.Key != null && present.Contains(pair.Key))
                 {
                     absentSinceByEnemy.Remove(id);
+                    continue;
+                }
+                // The confirmation window protects inactive or not-yet-scanned
+                // identities. A destroyed one (Drone.Explode, gibbing, scripted
+                // removal) can never return: retire it on this tick instead of
+                // leaving the client's copy alive for another 0.75 s.
+                if (pair.Key == null)
+                {
+                    missingIdsScratch.Add(id);
                     continue;
                 }
                 float firstMissingAt;
@@ -864,9 +1065,10 @@ namespace ULTRAKILL.Bloodlink.Enemies
 
         private void RemoveTrackedEnemy(uint id)
         {
+            remoteVisuals.Remove(id); nextVisualCapture.Remove(id); invalidVisualWarnings.Remove(id);
             enemiesById.Remove(id);
             stableKeyByEnemyId.Remove(id);
-            enemyTypeById.Remove(id);
+            enemyTypeById.Remove(id); archetypeByEnemyId.Remove(id);
             latestRemoteStates.Remove(id);
             latestFrameByEnemy.Remove(id);
             appliedHealthFrameByEnemy.Remove(id);
@@ -874,13 +1076,14 @@ namespace ULTRAKILL.Bloodlink.Enemies
             latestDamageFrameByEnemy.Remove(id);
             appliedDamageFrameByEnemy.Remove(id);
             latestDamageStates.Remove(id);
+            pendingImpacts.Remove(id);
             unresolvedAgeByEnemy.Remove(id);
             nextReplicaAttempt.Remove(id);
             absentSinceByEnemy.Remove(id);
             trackedKeysScratch.Clear();
             foreach (var pair in idsByEnemy)
                 if (pair.Value == id) trackedKeysScratch.Add(pair.Key);
-            for (var i = 0; i < trackedKeysScratch.Count; i++) idsByEnemy.Remove(trackedKeysScratch[i]);
+            for (var i = 0; i < trackedKeysScratch.Count; i++) { RemoveVisualBinding(trackedKeysScratch[i]); animatorBindings.Remove(trackedKeysScratch[i]); replicas.Remove(trackedKeysScratch[i]); idsByEnemy.Remove(trackedKeysScratch[i]); }
             trackedKeysScratch.Clear();
         }
 
@@ -899,6 +1102,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
             writer.Write(state.NetworkId);
             writer.Write(state.StableKey);
             writer.Write((int)state.Type);
+            writer.Write(state.ArchetypeKey);
             writer.Write(state.Position.x); writer.Write(state.Position.y); writer.Write(state.Position.z);
             writer.Write(state.Rotation.x); writer.Write(state.Rotation.y); writer.Write(state.Rotation.z); writer.Write(state.Rotation.w);
             writer.Write(Finite(state.Health) ? Mathf.Clamp(state.Health, 0f, 100000f) : 0f);
@@ -910,6 +1114,8 @@ namespace ULTRAKILL.Bloodlink.Enemies
             writer.Write(Finite(state.AnimationNormalizedTime) && state.AnimationNormalizedTime >= 0f && state.AnimationNormalizedTime < 1f ? state.AnimationNormalizedTime : 0f);
             EnemyAnimatorParameterCodec.Write(writer, state.AnimationParameters);
             writer.Write(state.AnimationSpeed);
+            EnemyPresentationCodec.WriteAnimation(writer, state.AnimationLayers);
+            EnemyPresentationCodec.WriteBossPoses(writer, state.BossPoses);
         }
 
         private static EnemyWireState ReadState(BinaryReader reader, uint frame)
@@ -917,6 +1123,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
             var id = reader.ReadUInt32();
             var stableKey = reader.ReadUInt32();
             var type = (EnemyType)reader.ReadInt32();
+            var archetypeKey = reader.ReadUInt32();
             var position = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
             var rotation = new Quaternion(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
             var health = reader.ReadSingle();
@@ -927,6 +1134,8 @@ namespace ULTRAKILL.Bloodlink.Enemies
             var animationTime = reader.ReadSingle();
             var animationParameters = EnemyAnimatorParameterCodec.Read(reader);
             var animationSpeed = reader.ReadSingle();
+            var animationLayers = EnemyPresentationCodec.ReadAnimation(reader);
+            var bossPoses = EnemyPresentationCodec.ReadBossPoses(reader);
             var rotationMagnitude = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
             if (id == 0 || !Enum.IsDefined(typeof(EnemyType), type) ||
                 !Finite(position.x) || !Finite(position.y) || !Finite(position.z) || position.sqrMagnitude > 100000f * 100000f ||
@@ -936,7 +1145,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 !Finite(animationTime) || animationTime < 0f || animationTime >= 1f ||
                 !Finite(animationSpeed) || animationSpeed < 0f || animationSpeed > 16f)
                 throw new InvalidDataException("Invalid enemy snapshot values.");
-            return new EnemyWireState { NetworkId = id, StableKey = stableKey, Type = type, Position = position, Rotation = rotation, Health = health, Dead = dead, Active = (flags & 4) != 0, Velocity = velocity, AnimationStateHash = animationHash, AnimationNormalizedTime = animationTime, AnimationSpeed = animationSpeed, AnimationParameters = animationParameters, HasKinematics = (flags & 1) != 0, HasAnimation = (flags & 2) != 0, Frame = frame };
+            return new EnemyWireState { NetworkId = id, StableKey = stableKey, Type = type, ArchetypeKey = archetypeKey, Position = position, Rotation = rotation, Health = health, Dead = dead, Active = (flags & 4) != 0, Velocity = velocity, AnimationStateHash = animationHash, AnimationNormalizedTime = animationTime, AnimationSpeed = animationSpeed, AnimationParameters = animationParameters, AnimationLayers = animationLayers, BossPoses = bossPoses, HasKinematics = (flags & 1) != 0, HasAnimation = (flags & 2) != 0, Frame = frame };
         }
 
         private static bool IsNewer(uint candidate, uint previous)

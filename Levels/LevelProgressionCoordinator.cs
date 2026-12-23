@@ -15,6 +15,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         private static readonly Dictionary<ActivateArena, float> lastArenaRequestAt = new Dictionary<ActivateArena, float>();
         private static readonly DamageRequestRateLimiter hostArenaRequestLimiter = new DamageRequestRateLimiter(2f, 1.5f);
         private static bool applyingRemoteArenaActivation;
+        internal static ActivateNextWaveHP PermittedHealthWave;
         private sealed class Deferred { public byte[] Payload; public float ExpiresAt; }
         private static readonly Dictionary<string, byte[]> committed = new Dictionary<string, byte[]>();
         private static readonly Dictionary<string, Deferred> deferred = new Dictionary<string, Deferred>();
@@ -39,6 +40,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         internal static void Reset()
         {
             authorizedRemoteWaves.Clear();
+            PermittedHealthWave = null;
             lastArenaRequestAt.Clear();
             hostArenaRequestLimiter.Clear();
             applyingRemoteArenaActivation = false;
@@ -48,6 +50,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         internal static void OnSceneChanged()
         {
             authorizedRemoteWaves.Clear();
+            PermittedHealthWave = null;
             lastArenaRequestAt.Clear();
             applyingRemoteArenaActivation = false;
             committed.Clear(); deferred.Clear(); requested.Clear(); retryAt = 0f;
@@ -62,6 +65,7 @@ namespace ULTRAKILL.Bloodlink.Levels
         {
             var plugin = BloodlinkPlugin.Instance;
             if (plugin == null || !plugin.IsConnected || plugin.IsHost || arena == null) return;
+            if (AwaitsIdentity(arena)) { CheckpointIdentityHold.Defer(() => RequestArenaActivation(arena)); return; }
             byte componentIndex;
             string sceneName;
             string path;
@@ -80,29 +84,54 @@ namespace ULTRAKILL.Bloodlink.Levels
             if (plugin == null || !plugin.IsConnected || plugin.IsHost) return true;
             if (ItemSync.IsApplyingScenario) return true;
             if (applyingRemoteArenaActivation) return true;
-            RequestArenaActivation(arena);
-            return false;
+            // An exception thrown from a Harmony prefix aborts the native Activate.
+            // When the arena cannot be addressed (runtime/unstable path), the request
+            // never reached the host and the client's arena never started: run it
+            // natively instead of leaving the encounter dead on this side.
+            try { RequestArenaActivation(arena); return false; }
+            catch (ArgumentException error) { ReportUnaddressableArena(arena, error); return true; }
         }
+        private static float nextArenaWarning;
+        private static void ReportUnaddressableArena(Component arena, Exception error)
+        {
+            if (Time.unscaledTime < nextArenaWarning) return;
+            nextArenaWarning = Time.unscaledTime + 10f;
+            BloodlinkPlugin.Instance?.LogPresentationWarning("Arena " + (arena != null ? arena.name : "?") + " cannot be replicated (" + error.Message + "); running it natively on this peer.");
+        }
+
+        private static bool AwaitsIdentity(Component target) =>
+            CheckpointIdentityHold.Active && target != null && !SceneObjectIdentity.HasPrimedIdentity(target.transform);
+        // These destroy themselves at the end of their own native sequence, which
+        // every peer runs. Their tombstone must never overtake the event that
+        // starts the sequence; it is kept for players who join later.
+        internal static bool EndsItself(string componentType) =>
+            componentType == nameof(ActivateArena) || componentType == nameof(ActivateNextWave) || componentType == nameof(ActivateNextWaveHP);
 
         internal static void ArenaActivationCompleted(ActivateArena arena, bool wasActivated)
         {
             var plugin = BloodlinkPlugin.Instance;
             if (plugin == null || !plugin.IsHost || !plugin.IsConnected || wasActivated || arena == null || !arena.activated) return;
+            if (AwaitsIdentity(arena)) { CheckpointIdentityHold.Defer(() => ArenaActivationCompleted(arena, false)); return; }
             foreach (var player in plugin.Network.Players.Values) plugin.Network.AllowPlayerReposition(player.PlayerId);
             plugin.RelocateLocalPlayerIntoArena(arena);
             byte componentIndex;
             string sceneName;
             string path;
             if (!SceneObjectIdentity.TryBuild(arena, out sceneName, out path, out componentIndex)) return;
-            Broadcast(plugin.Network,
-                LevelProgressionEventCodec.Encode(LevelProgressionEventKind.ArenaActivated, sceneName, path, componentIndex));
+            try
+            {
+                Broadcast(plugin.Network,
+                    LevelProgressionEventCodec.Encode(LevelProgressionEventKind.ArenaActivated, sceneName, path, componentIndex));
+            }
+            catch (ArgumentException error) { ReportUnaddressableArena(arena, error); }
         }
 
         internal static bool ShouldRunWaveTick(ActivateNextWave wave, out bool wasActivated)
         {
             wasActivated = wave != null && wave.activated;
             var plugin = BloodlinkPlugin.Instance;
-            if (plugin == null || !plugin.IsConnected || plugin.IsHost) return true;
+            if (plugin == null || !plugin.IsConnected) return true;
+            if (plugin.IsHost) { WaveIntegrityVerifier.Observe(wave); return true; }
             if (wave == null || !authorizedRemoteWaves.Remove(wave)) return false;
             wave.deadEnemies = Mathf.Max(wave.deadEnemies, wave.enemyCount);
             return true;
@@ -116,8 +145,12 @@ namespace ULTRAKILL.Bloodlink.Levels
             string sceneName;
             string path;
             if (!SceneObjectIdentity.TryBuild(wave, out sceneName, out path, out componentIndex)) return;
-            Broadcast(plugin.Network,
-                LevelProgressionEventCodec.Encode(LevelProgressionEventKind.WaveAdvanced, sceneName, path, componentIndex));
+            try
+            {
+                Broadcast(plugin.Network,
+                    LevelProgressionEventCodec.Encode(LevelProgressionEventKind.WaveAdvanced, sceneName, path, componentIndex));
+            }
+            catch (ArgumentException error) { ReportUnaddressableArena(wave, error); }
         }
 
         internal static void Receive(uint senderId, byte[] payload)
@@ -164,6 +197,17 @@ namespace ULTRAKILL.Bloodlink.Levels
                 finally { applyingRemoteArenaActivation = false; }
                 plugin.RelocateLocalPlayerIntoArena(arena);
             }
+            else if (eventData.Kind == LevelProgressionEventKind.HealthWaveAdvanced)
+            {
+                var wave = SceneObjectIdentity.Resolve<ActivateNextWaveHP>(eventData.SceneName, eventData.ObjectPath, eventData.ComponentIndex);
+                if (wave == null) { if (!deferred.ContainsKey(eventKey)) deferred[eventKey] = new Deferred { Payload = payload, ExpiresAt = Time.unscaledTime + 30f }; return; }
+                deferred.Remove(eventKey);
+                if (wave.activated) return;
+                var target = wave.target;
+                PermittedHealthWave = wave;
+                try { wave.target = null; wave.Update(); }
+                finally { wave.target = target; PermittedHealthWave = null; }
+            }
             else if (eventData.Kind == LevelProgressionEventKind.WaveAdvanced)
             {
                 var wave = SceneObjectIdentity.Resolve<ActivateNextWave>(eventData.SceneName, eventData.ObjectPath, eventData.ComponentIndex);
@@ -172,9 +216,19 @@ namespace ULTRAKILL.Bloodlink.Levels
                 if (wave.activated) return;
                 wave.deadEnemies = Mathf.Max(wave.deadEnemies, wave.enemyCount);
                 authorizedRemoteWaves.Add(wave);
-                try { AccessTools.Method(typeof(ActivateNextWave), "FixedUpdate").Invoke(wave, null); }
+                try { wave.FixedUpdate(); }
                 finally { authorizedRemoteWaves.Remove(wave); }
             }
+        }
+
+        internal static void HealthWaveCompleted(ActivateNextWaveHP wave, bool wasActivated)
+        {
+            var plugin = BloodlinkPlugin.Instance;
+            if (plugin == null || !plugin.IsConnected || !plugin.IsHost || wasActivated || wave == null || !wave.activated) return;
+            string scene, path; byte index;
+            if (!SceneObjectIdentity.TryBuild(wave, out scene, out path, out index)) return;
+            try { Broadcast(plugin.Network, LevelProgressionEventCodec.Encode(LevelProgressionEventKind.HealthWaveAdvanced, scene, path, index)); }
+            catch (ArgumentException error) { ReportUnaddressableArena(wave, error); }
         }
 
         private static bool IsPlayerInsideArenaTrigger(ActivateArena arena, Vector3 playerPosition)

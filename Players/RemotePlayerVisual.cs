@@ -1,7 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
-using HarmonyLib;
 using ULTRAKILL.Bloodlink.Networking;
 using UnityEngine;
 
@@ -18,9 +17,7 @@ namespace ULTRAKILL.Bloodlink.Players
         private readonly List<TimedSnapshot> buffer = new List<TimedSnapshot>(8);
         private readonly List<Animator> animators = new List<Animator>();
         private readonly Dictionary<Animator, HashSet<int>> animatorParameterHashes = new Dictionary<Animator, HashSet<int>>();
-        private readonly List<GameObject> remoteCoinInstances = new List<GameObject>();
-        private readonly List<GameObject> remoteNailInstances = new List<GameObject>();
-        private readonly List<GameObject> remoteRocketInstances = new List<GameObject>();
+        private readonly List<GameObject> remoteSprayInstances = new List<GameObject>();
         private Renderer[] visualRenderers;
         private MaterialPropertyBlock[] appearanceBlocks;
         private uint lastPrimaryColor = uint.MaxValue;
@@ -35,15 +32,21 @@ namespace ULTRAKILL.Bloodlink.Players
         private Transform remoteChest;
         private Quaternion modelBaseLocalRotation = Quaternion.identity;
         private float landingLayerWeight;
-        private TextMesh nameplate;
-        private TextMesh nameplateShadow;
+        private PlayerNameplate nameplate;
+        internal void SetNameplateHidden(bool hidden) { if (nameplate != null) nameplate.SetHidden(hidden); }
         private uint lastReceivedTick;
         private bool hasReceivedSnapshot;
         private Transform recoilingWeapon;
         private Vector3 weaponRestPosition;
         private Quaternion weaponRestRotation;
-        private float recoilUntil;
+        private float recoilRemaining;
         private int lastDeadState = -1;
+        private int lastVisualHealth = -1;
+        private float authoritativeBloodUntil;
+        private bool lastVisualDead;
+        private float deathStartedAt;
+        private Vector3 standingModelPosition;
+        private bool deathPoseActive;
         private float nextAnimatorDiagnosticAt;
         private byte lastWeaponSlot = byte.MaxValue;
         private byte lastWeaponVariation = byte.MaxValue;
@@ -125,6 +128,7 @@ namespace ULTRAKILL.Bloodlink.Players
                 audio.enabled = false;
             }
             visual.modelRoot = rig.transform;
+            visual.standingModelPosition = rig.transform.localPosition;
             visual.modelBaseLocalRotation = Quaternion.identity;
 
             foreach (var renderer in model.GetComponentsInChildren<Renderer>(true))
@@ -138,15 +142,12 @@ namespace ULTRAKILL.Bloodlink.Players
             visual.appearanceBlocks = new MaterialPropertyBlock[visual.visualRenderers.Length];
             for (var i = 0; i < visual.appearanceBlocks.Length; i++) visual.appearanceBlocks[i] = new MaterialPropertyBlock();
 
-            var animationFields = typeof(PlayerAnimations);
-            var sourceWeapons = (GameObject[])AccessTools.Field(animationFields, "weapons").GetValue(template);
-            var sourceAlternateWeapons = (GameObject[])AccessTools.Field(animationFields, "altweapons").GetValue(template);
-            visual.baseWeapons = RemapWeapons(sourceWeapons, template.transform, rig.transform);
-            visual.alternateWeapons = RemapWeapons(sourceAlternateWeapons, template.transform, rig.transform);
+            visual.baseWeapons = RemapWeapons(template.weapons, template.transform, rig.transform);
+            visual.alternateWeapons = RemapWeapons(template.altweapons, template.transform, rig.transform);
             var copiedAnimations = rig.GetComponent<PlayerAnimations>();
-            visual.remoteHead = GetTransformField(copiedAnimations, "head");
-            visual.remoteRightArm = GetTransformField(copiedAnimations, "rightArm");
-            visual.remoteChest = GetTransformField(copiedAnimations, "chest");
+            visual.remoteHead = copiedAnimations != null ? copiedAnimations.head : null;
+            visual.remoteRightArm = copiedAnimations != null ? copiedAnimations.rightArm : null;
+            visual.remoteChest = copiedAnimations != null ? copiedAnimations.chest : null;
             // Disabled MonoBehaviours still receive Awake when their clone becomes
             // active. Remove local singleton/controllers before activating this rig.
             foreach (var script in rig.GetComponentsInChildren<MonoBehaviour>(true))
@@ -182,38 +183,9 @@ namespace ULTRAKILL.Bloodlink.Players
                 }
             }
 
-            var nameObject = new GameObject("Remote Player Name", typeof(TextMesh));
-            nameObject.transform.SetParent(root.transform, false);
-            nameObject.transform.localPosition = new Vector3(0f, 2.1f, 0f);
-            visual.nameplate = nameObject.GetComponent<TextMesh>();
-            visual.nameplate.text = playerName ?? ("Player " + playerId);
-            visual.nameplate.fontSize = 64;
-            visual.nameplate.characterSize = 0.075f;
-            visual.nameplate.anchor = TextAnchor.MiddleCenter;
-            visual.nameplate.alignment = TextAlignment.Center;
-            visual.nameplate.color = new Color(1f, 0.87f, 0.82f, 1f);
-            visual.nameplate.font = Resources.GetBuiltinResource<Font>("Arial.ttf");
-            visual.nameplate.GetComponent<MeshRenderer>().sortingOrder = 100;
-            var shadowObject = new GameObject("Remote Player Name Shadow", typeof(TextMesh));
-            shadowObject.transform.SetParent(root.transform, false);
-            shadowObject.transform.localPosition = new Vector3(0f, 2.1f, 0.005f);
-            visual.nameplateShadow = shadowObject.GetComponent<TextMesh>();
-            visual.nameplateShadow.font = visual.nameplate.font;
-            visual.nameplateShadow.fontSize = visual.nameplate.fontSize;
-            visual.nameplateShadow.characterSize = visual.nameplate.characterSize;
-            visual.nameplateShadow.anchor = TextAnchor.MiddleCenter;
-            visual.nameplateShadow.alignment = TextAlignment.Center;
-            visual.nameplateShadow.color = new Color(0f, 0f, 0f, 0.92f);
-            visual.nameplateShadow.GetComponent<MeshRenderer>().sortingOrder = 99;
-            visual.nameplateShadow.text = visual.nameplate.text;
+            // The settings preview is a body on a turntable, not a teammate.
+            if (playerId != uint.MaxValue) visual.nameplate = PlayerNameplate.Create(root.transform, playerId, playerName);
             return visual;
-        }
-
-        private static Transform GetTransformField(PlayerAnimations animations, string fieldName)
-        {
-            if (animations == null) return null;
-            var field = AccessTools.Field(typeof(PlayerAnimations), fieldName);
-            return field != null ? field.GetValue(animations) as Transform : null;
         }
 
         private static Vector3 GetRelativeScale(Transform source, Transform sourceRoot)
@@ -260,9 +232,38 @@ namespace ULTRAKILL.Bloodlink.Players
             return current == root ? string.Join("/", names.ToArray()) : string.Empty;
         }
 
+        private bool replayPresentation;
+        internal void ApplyReplaySnapshot(PlayerSnapshot state, bool seek, float speed, float animationDelta = 0f)
+        {
+            replayPresentation = true;
+            buffer.Clear();
+            transform.SetPositionAndRotation(state.Position, Quaternion.Euler(0, state.Rotation.eulerAngles.y, 0));
+            hasRenderedPosition = false;
+            // LateUpdate leaves a replay actor alone, so its recoil and landing
+            // weight run on the recording's clock here.
+            if (seek) { RestoreWeaponRecoil(); landingLayerWeight = Mathf.Min(landingLayerWeight, 0.0001f); }
+            float elapsed = seek ? 1f : speed <= 0f ? 0f : Mathf.Max(0f, animationDelta);
+            UpdateWeaponRecoil(elapsed); UpdateAnimationLayers(elapsed);
+            Push(state);
+            Animate(state);
+            foreach (var animator in animators)
+                if (animator != null)
+                {
+                    // Replay owns animation time; do not also tick it through the
+                    // live network visual's unscaled Animator update.
+                    animator.enabled = false;
+                    animator.speed = 1f;
+                    animator.Update(seek || speed <= 0f ? 0f : Mathf.Max(0f, animationDelta));
+                }
+        }
         public void Push(PlayerSnapshot state)
         {
             if (state == null) return;
+            var newlyDead = state.Health == 0 || (state.MovementFlags & 4) != 0;
+            if (!replayPresentation && lastVisualHealth >= 0 && !lastVisualDead && state.Health < lastVisualHealth && Time.unscaledTime >= authoritativeBloodUntil)
+                PlayerBloodEffects.Spawn(state.Position + Vector3.up * 0.5f, -transform.forward);
+            lastVisualHealth = state.Health;
+            lastVisualDead = newlyDead;
             if (!hasReceivedSnapshot || state.Tick != lastReceivedTick)
             {
                 if (buffer.Count > 0)
@@ -278,17 +279,9 @@ namespace ULTRAKILL.Bloodlink.Players
                 buffer.Add(new TimedSnapshot { State = state, ReceivedAt = Time.unscaledTime });
                 lastReceivedTick = state.Tick;
                 hasReceivedSnapshot = true;
-                while (buffer.Count > 12) buffer.RemoveAt(0);
+                while (buffer.Count > 24) buffer.RemoveAt(0);
             }
-            if (nameplate != null)
-            {
-                var isDead = (state.MovementFlags & 4) != 0;
-                nameplate.text = isDead
-                    ? (state.PlayerName ?? ("Player " + PlayerId)) + "\nDEAD"
-                    : (state.PlayerName ?? ("Player " + PlayerId)) + "\n" + state.Health + " HP";
-                if (nameplateShadow != null) nameplateShadow.text = nameplate.text;
-                nameplate.color = isDead ? new Color(0.72f, 0.72f, 0.72f, 1f) : new Color(1f, 0.87f, 0.82f, 1f);
-            }
+            if (nameplate != null) nameplate.SetState(state.PlayerName, state.Health, (state.MovementFlags & 4) != 0, state.PrimaryColor);
             if ((state.MovementFlags & 4) != 0) SetWeapon(0, 0);
             else SetWeapon(state.WeaponSlot, state.WeaponVariation, state.WeaponAlternate);
             ApplyAppearance(state.PrimaryColor, state.SecondaryColor, state.LightColor, state.GlowIntensity);
@@ -296,8 +289,9 @@ namespace ULTRAKILL.Bloodlink.Players
 
         private void LateUpdate()
         {
-            UpdateWeaponRecoil();
-            UpdateAnimationLayers();
+            if (replayPresentation) return;
+            UpdateWeaponRecoil(Time.unscaledDeltaTime);
+            UpdateAnimationLayers(Time.unscaledDeltaTime);
             if (buffer.Count == 0) return;
             var renderTime = Time.unscaledTime - 0.1f;
             var first = buffer[0];
@@ -326,14 +320,23 @@ namespace ULTRAKILL.Bloodlink.Players
             Animate(last.State);
         }
 
-        public void PlayWeaponFire(byte slot, byte variation, byte fireKind, Quaternion aimRotation, bool weaponAlternate = false)
+        public void PlayWeaponFire(byte slot, byte variation, byte fireKind, Quaternion aimRotation, bool weaponAlternate = false,
+            byte detail = 0, bool hasPoint = false, Vector3 point = default)
         {
             SetWeapon(slot, variation, weaponAlternate);
             var selected = slot > 0 ? slot - 1 : byte.MaxValue;
             var weapons = lastWeaponAlternate ? alternateWeapons : baseWeapons;
             if (selected >= weapons.Length || weapons[selected] == null) return;
             var weapon = weapons[selected].transform;
-            PlayMuzzleFlash(weapon.gameObject, slot, fireKind, aimRotation);
+            if (!replayPresentation)
+            {
+                // Beams (revolver, railcannon, coins, ricochets) arrive as
+                // resolved WeaponBeam records; explosions as WeaponExplosion.
+                PlayMuzzleFlash(weapon.gameObject, slot, variation, fireKind, aimRotation, weaponAlternate);
+                PlayWeaponSound(weapon.position, slot, variation, fireKind, weaponAlternate, detail);
+                if (slot == 2 && fireKind == 2 && !weaponAlternate) PlayShotgunPellets(weapon.gameObject, variation, aimRotation, detail);
+                else if (slot == 2 && fireKind == 10 && hasPoint) PlayHammerImpact(variation, detail, point, aimRotation);
+            }
             foreach (var animator in animators)
             {
                 SetFloatIfPresent(animator, "ShootSpeed", 1f);
@@ -346,7 +349,7 @@ namespace ULTRAKILL.Bloodlink.Players
                 weaponRestPosition = weapon.localPosition;
                 weaponRestRotation = weapon.localRotation;
             }
-            recoilUntil = Time.unscaledTime + 0.075f;
+            recoilRemaining = 0.075f;
             weapon.localPosition = weaponRestPosition + Vector3.back * 0.055f;
             weapon.localRotation = weaponRestRotation * Quaternion.Euler(-5f, 0f, 0f);
         }
@@ -381,224 +384,575 @@ namespace ULTRAKILL.Bloodlink.Players
             }
         }
 
-        public void PlayCoinProjectile(CoinProjectileEvent coin)
+        internal void PlaySpray(SprayProjectile launch, Vector3 gravity)
         {
-            if (coin == null || coin.OwnerPlayerId != PlayerId) return;
-            var weaponSet = lastWeaponAlternate ? alternateWeapons : baseWeapons;
-            if (weaponSet == null || weaponSet.Length == 0 || weaponSet[0] == null) return;
-            GameObject coinPrefab = null;
-            var behaviours = weaponSet[0].GetComponentsInChildren<Behaviour>(true);
-            for (var i = 0; i < behaviours.Length; i++)
+            GameObject prefab;
+            if (launch.Kind == SprayProjectileKind.Gasoline)
             {
-                var behaviour = behaviours[i];
-                if (behaviour == null || behaviour.GetType().Name != "Revolver") continue;
-                var field = AccessTools.Field(behaviour.GetType(), "coin");
-                if (field != null) coinPrefab = field.GetValue(behaviour) as GameObject;
-                break;
+                var launcher = PlayerWeaponResources.Find<RocketLauncher>(launch.Variation);
+                prefab = launcher != null && launcher.napalmProjectile != null ? launcher.napalmProjectile.gameObject : null;
             }
-            if (coinPrefab == null) return;
-            PlayPrefabOneShots(coinPrefab, coin.Position);
-
-            for (var i = remoteCoinInstances.Count - 1; i >= 0; i--)
-                if (remoteCoinInstances[i] == null) remoteCoinInstances.RemoveAt(i);
-            while (remoteCoinInstances.Count >= 8)
+            else
             {
-                if (remoteCoinInstances[0] != null) Destroy(remoteCoinInstances[0]);
-                remoteCoinInstances.RemoveAt(0);
+                var nailgun = PlayerWeaponResources.Find<Nailgun>(launch.Variation);
+                prefab = nailgun == null ? null : launch.Kind == SprayProjectileKind.HeatedNail ? nailgun.heatedNail : nailgun.nail;
             }
-
-            var instance = InstantiateCosmeticProjectile(coinPrefab, coin.Position, coin.Rotation, coin.Velocity,
-                coin.Gravity, coin.AngularVelocity, 5f, "Bloodlink Remote Coin " + PlayerId);
-            if (instance == null) return;
-            remoteCoinInstances.Add(instance);
+            LaunchSpray(prefab, launch, gravity, remoteSprayInstances, 64);
         }
 
-        public void PlayNailProjectile(NailProjectileEvent projectile)
+        private static readonly List<GameObject> enemyNails = new List<GameObject>();
+        internal static void PlayEnemyNail(GameObject prefab, SprayProjectile launch, Vector3 gravity) =>
+            LaunchSpray(prefab, launch, gravity, enemyNails, 128);
+
+        private static void LaunchSpray(GameObject prefab, SprayProjectile launch, Vector3 gravity, List<GameObject> instances, int maximum)
         {
-            if (projectile == null || projectile.OwnerPlayerId != PlayerId) return;
-            var weaponSet = lastWeaponAlternate ? alternateWeapons : baseWeapons;
-            if (weaponSet == null || weaponSet.Length <= 2 || weaponSet[2] == null) return;
-            GameObject projectilePrefab = null;
-            var behaviours = weaponSet[2].GetComponentsInChildren<Behaviour>(true);
-            for (var i = 0; i < behaviours.Length; i++)
-            {
-                var behaviour = behaviours[i];
-                if (behaviour == null || behaviour.GetType().Name != "Nailgun") continue;
-                var fieldName = projectile.VisualKind == 1 || projectile.VisualKind == 3 ? "heatedNail" : "nail";
-                var field = AccessTools.Field(behaviour.GetType(), fieldName);
-                if (field != null) projectilePrefab = field.GetValue(behaviour) as GameObject;
-                break;
-            }
-            if (projectilePrefab == null) return;
-
-            for (var i = remoteNailInstances.Count - 1; i >= 0; i--)
-                if (remoteNailInstances[i] == null) remoteNailInstances.RemoveAt(i);
-            while (remoteNailInstances.Count >= 40)
-            {
-                if (remoteNailInstances[0] != null) Destroy(remoteNailInstances[0]);
-                remoteNailInstances.RemoveAt(0);
-            }
-
-            var instance = InstantiateCosmeticProjectile(projectilePrefab, projectile.Position, projectile.Rotation,
-                projectile.Velocity, projectile.Gravity, projectile.AngularVelocity, 3f,
-                "Bloodlink Remote Nail Projectile " + PlayerId);
+            if (prefab == null) return;
+            TrimInstances(instances, maximum);
+            var instance = InstantiateCosmeticProjectile(prefab, launch.Position, Quaternion.LookRotation(launch.Velocity),
+                launch.Velocity, gravity, Vector3.zero, 3f, "Bloodlink remote spray");
             if (instance == null) return;
-            remoteNailInstances.Add(instance);
+            var flight = instance.GetComponent<CosmeticProjectileFlight>();
+            if (launch.Kind == SprayProjectileKind.Gasoline) flight.SetImpact(CosmeticImpact.Vanish);
+            else
+            {
+                flight.SetImpact(CosmeticImpact.Stick, 1f);
+                flight.FaceAgainstVelocity();
+                // The native nail clears/starts its trail at spawn; a copy instantiated at
+                // the muzzle must not draw a streak from the prefab origin.
+                foreach (var trail in instance.GetComponentsInChildren<TrailRenderer>(true)) trail.Clear();
+            }
+            instances.Add(instance);
         }
 
-        public void PlayRocketProjectile(RocketProjectileEvent projectile)
+        internal GameObject CreateProjectile(PlayerProjectileState state)
         {
-            if (projectile == null || projectile.OwnerPlayerId != PlayerId) return;
-            var weaponSet = lastWeaponAlternate ? alternateWeapons : baseWeapons;
-            if (weaponSet == null || weaponSet.Length <= 4 || weaponSet[4] == null) return;
-            GameObject projectilePrefab = null;
-            var behaviours = weaponSet[4].GetComponentsInChildren<Behaviour>(true);
-            for (var i = 0; i < behaviours.Length; i++)
-            {
-                var behaviour = behaviours[i];
-                if (behaviour == null || behaviour.GetType().Name != "RocketLauncher") continue;
-                var fieldName = projectile.VisualKind == 1 ? "cannonBall"
-                    : projectile.VisualKind == 2 ? "napalmProjectile" : "rocket";
-                var field = AccessTools.Field(behaviour.GetType(), fieldName);
-                var value = field != null ? field.GetValue(behaviour) : null;
-                var body = value as Rigidbody;
-                projectilePrefab = body != null ? body.gameObject : value as GameObject;
-                break;
-            }
-            if (projectilePrefab == null) return;
+            var prefab = FindProjectilePrefab(state.Kind, state.Variation, state.Alternate);
+            if (prefab == null) return null;
+            if (state.Kind == PlayerProjectileKind.Coin) PlayPrefabOneShots(prefab, state.Position);
+            var instance = InstantiateCosmeticProjectile(prefab, state.Position, state.Rotation, Vector3.zero, Vector3.zero, Vector3.zero, 10f, "Bloodlink remote projectile");
+            // Its owner reports where it is; nothing is simulated here.
+            if (instance != null) instance.GetComponent<CosmeticProjectileFlight>().enabled = false;
+            return instance;
+        }
 
-            for (var i = remoteRocketInstances.Count - 1; i >= 0; i--)
-                if (remoteRocketInstances[i] == null) remoteRocketInstances.RemoveAt(i);
-            while (remoteRocketInstances.Count >= 12)
+        private static GameObject FindProjectilePrefab(PlayerProjectileKind kind, byte variation, bool alternate)
+        {
+            switch (kind)
             {
-                if (remoteRocketInstances[0] != null) Destroy(remoteRocketInstances[0]);
-                remoteRocketInstances.RemoveAt(0);
+                case PlayerProjectileKind.Coin:
+                {
+                    var revolver = PlayerWeaponResources.Find<Revolver>(variation, alternate) ?? PlayerWeaponResources.Find<Revolver>(variation);
+                    return revolver != null ? revolver.coin : null;
+                }
+                case PlayerProjectileKind.Saw: case PlayerProjectileKind.HeatedSaw:
+                {
+                    var nailgun = PlayerWeaponResources.Find<Nailgun>(variation, true);
+                    return nailgun == null ? null : kind == PlayerProjectileKind.HeatedSaw ? nailgun.heatedNail : nailgun.nail;
+                }
+                case PlayerProjectileKind.Chainsaw:
+                {
+                    var shotgun = PlayerWeaponResources.Find<Shotgun>(variation);
+                    if (shotgun != null && shotgun.chainsaw != null) return shotgun.chainsaw.gameObject;
+                    var hammer = PlayerWeaponResources.Find<ShotgunHammer>(variation, true);
+                    return hammer != null && hammer.chainsaw != null ? hammer.chainsaw.gameObject : null;
+                }
+                case PlayerProjectileKind.Core:
+                {
+                    var hammer = alternate ? PlayerWeaponResources.Find<ShotgunHammer>(variation, true) : null;
+                    if (hammer != null && hammer.grenade != null) return hammer.grenade;
+                    var shotgun = PlayerWeaponResources.Find<Shotgun>(variation);
+                    return shotgun != null ? shotgun.grenade : null;
+                }
+                case PlayerProjectileKind.Rocket: case PlayerProjectileKind.Cannonball:
+                {
+                    var launcher = PlayerWeaponResources.Find<RocketLauncher>(variation);
+                    if (launcher == null) return null;
+                    return kind == PlayerProjectileKind.Rocket ? launcher.rocket : launcher.cannonBall != null ? launcher.cannonBall.gameObject : null;
+                }
+                case PlayerProjectileKind.Drill:
+                {
+                    var rail = PlayerWeaponResources.Find<Railcannon>(variation);
+                    return rail != null && rail.beam != null && rail.beam.GetComponent<Harpoon>() != null ? rail.beam : null;
+                }
+                default:
+                {
+                    var nailgun = PlayerWeaponResources.Find<Nailgun>(variation, alternate) ?? PlayerWeaponResources.Find<Nailgun>(variation);
+                    if (nailgun == null) return null;
+                    return kind == PlayerProjectileKind.Magnet ? nailgun.magnetNail : nailgun.zapper != null ? nailgun.zapper.gameObject : null;
+                }
             }
+        }
 
-            var instance = InstantiateCosmeticProjectile(projectilePrefab, projectile.Position, projectile.Rotation,
-                projectile.Velocity, projectile.Gravity, projectile.AngularVelocity, 4f,
-                "Bloodlink Remote Rocket Projectile " + PlayerId);
+        internal bool TryGetMuzzle(out Vector3 muzzle)
+        {
+            var selected = lastWeaponSlot > 0 ? lastWeaponSlot - 1 : byte.MaxValue;
+            var weapons = lastWeaponAlternate ? alternateWeapons : baseWeapons;
+            bool held = selected < weapons.Length && weapons[selected] != null;
+            muzzle = held ? weapons[selected].transform.position : transform.position;
+            return held;
+        }
+
+        private readonly List<GameObject> remoteBeams = new List<GameObject>();
+        private readonly List<GameObject> remoteExplosions = new List<GameObject>();
+
+        // A beam segment resolved by the shooter's own native RevolverBeam
+        // (primary shot, ricochet, coin reflection, railcannon). Drawn with the
+        // same prefab in its native visual-only mode (fake = true).
+        public void PlayWeaponBeam(WeaponBeamEvent beam)
+        {
+            if (beam == null || beam.OwnerPlayerId != PlayerId || replayPresentation) return;
+            var prefab = PlayerWeaponResources.FindBeamPrefab(beam.PrefabName);
+            if (prefab == null)
+            {
+                // The viewer has not loaded that exact prefab: fall back to the
+                // same weapon's beam when the viewer owns it.
+                if (beam.WeaponSlot == 1)
+                {
+                    var revolver = PlayerWeaponResources.Find<Revolver>(beam.WeaponVariation, beam.WeaponAlternate) ?? PlayerWeaponResources.Find<Revolver>(beam.WeaponVariation);
+                    if (revolver != null) prefab = beam.PrefabName.IndexOf("Super", StringComparison.OrdinalIgnoreCase) >= 0 ? revolver.revolverBeamSuper : revolver.revolverBeam;
+                }
+                else if (beam.WeaponSlot == 4)
+                {
+                    var rail = PlayerWeaponResources.Find<Railcannon>(beam.WeaponVariation);
+                    if (rail != null) prefab = rail.beam;
+                }
+            }
+            var start = beam.Start;
+            if (beam.Primary)
+            {
+                // The shooter's line starts at their first-person barrel; start
+                // ours at the avatar's gun when it is where the shot came from.
+                if (TryGetMuzzle(out var muzzle))
+                {
+                    var toEnd = beam.End - muzzle;
+                    if ((muzzle - beam.Start).sqrMagnitude < 16f && toEnd.sqrMagnitude > 0.25f) start = muzzle + toEnd.normalized * .35f;
+                }
+            }
+            TrimInstances(remoteBeams, 32);
+            var instance = PlayNativeBeam(prefab, start, beam.End, beam.HitSurface);
+            if (instance != null) remoteBeams.Add(instance);
+        }
+
+        // An Explosion the shooter's own weapon created (rocket, core, pump,
+        // malicious beam, knuckleblaster...). Presented harmless; any damage
+        // or knockback already happened on the authoritative path.
+        public void PlayWeaponExplosion(WeaponExplosionEvent explosion)
+        {
+            if (explosion == null || explosion.OwnerPlayerId != PlayerId || replayPresentation) return;
+            var prefab = PlayerWeaponResources.FindExplosionPrefab(explosion.PrefabName);
+            if (prefab == null) return;
+            TrimInstances(remoteExplosions, 10);
+            var instance = SpawnCosmeticExplosion(prefab, explosion.Position, explosion.Rotation, explosion.MaxSize);
             if (instance == null) return;
-            remoteRocketInstances.Add(instance);
+            instance.GetComponent<RemoteWeaponEffectMarker>().OwnerPlayerId = PlayerId;
+            remoteExplosions.Add(instance);
+        }
+
+        // Presents the game's own RevolverBeam prefab in its native visual-only
+        // mode: with fake = true, Start() skips Shoot() (no raycast damage, no
+        // ricochet, no coin interaction) and only fades the line, light and
+        // muzzle child. The native hit particle is placed at the impact point.
+        private GameObject PlayNativeBeam(GameObject prefab, Vector3 origin, Vector3 end, bool hitSurface)
+        {
+            if (prefab == null || prefab.GetComponent<RevolverBeam>() == null || prefab.GetComponent<LineRenderer>() == null) return null;
+            var direction = end - origin;
+            if (direction.sqrMagnitude < 0.0001f) return null;
+            direction.Normalize();
+            var guard = new GameObject("Bloodlink inactive remote beam"); guard.SetActive(false);
+            GameObject go = null;
+            try
+            {
+                go = Instantiate(prefab, origin, Quaternion.LookRotation(direction), guard.transform);
+                go.name = "Bloodlink remote beam " + PlayerId;
+                go.AddComponent<RemoteWeaponEffectMarker>().OwnerPlayerId = PlayerId;
+                var beam = go.GetComponent<RevolverBeam>();
+                beam.fake = true; beam.aimAssist = false; beam.ricochetAmount = 0; beam.sourceWeapon = null;
+                beam.alternateStartPoint = Vector3.zero; beam.canHitProjectiles = false; beam.hitAmount = 1;
+                PrepareVisualOnly(go);
+                // Same work as RevolverBeam.FakeShoot, which needs the LineRenderer
+                // cached by Start(); set it here so the first frame is already correct.
+                var line = go.GetComponent<LineRenderer>();
+                line.useWorldSpace = true; line.positionCount = 2; line.SetPosition(0, origin); line.SetPosition(1, end);
+                if (go.transform.childCount > 0)
+                {
+                    var child = go.transform.GetChild(0);
+                    if (beam.noMuzzleflash) child.gameObject.SetActive(false);
+                    else child.SetPositionAndRotation(origin, go.transform.rotation);
+                }
+                go.transform.SetParent(null, true); go.SetActive(true);
+                Destroy(go, 3f); // fallback; the native fade normally destroys it first
+                Core.BloodlinkPlugin.Instance?.TrackReplaySpawn(line);
+                if (hitSurface && beam.hitParticle != null)
+                {
+                    var rotation = Quaternion.LookRotation(direction);
+                    // HitSomething orients the native hit particle to the surface normal.
+                    if (Physics.Raycast(end - direction * .5f, direction, out var hit, 1f, LayerMaskDefaults.Get(LMD.Environment), QueryTriggerInteraction.Ignore))
+                        rotation = Quaternion.LookRotation(hit.normal);
+                    SpawnHarmlessEffect(beam.hitParticle, end, rotation, 3f);
+                }
+                return go;
+            }
+            catch (Exception error)
+            {
+                if (go != null) Destroy(go);
+                Core.BloodlinkPlugin.Instance?.LogPresentationWarning("Remote beam presentation failed: " + error.Message);
+                return null;
+            }
+            finally { Destroy(guard); }
+        }
+
+        // Native MonoBehaviours that only animate, fade or self-destruct an
+        // effect. Every other script on a remote presentation is destroyed
+        // before activation, so its Awake/OnEnable never run (no ObjectTracker
+        // registration, no ObjectActivator, no gasoline ignition, no damage).
+        private static readonly HashSet<string> visualOnlyScripts = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Explosion", "ExplosionController", "RevolverBeam", "RemoveOnTime", "ScaleNFade", "ScrollingTexture",
+            "AlwaysLookAtCamera", "AnimatedTexture", "Spin", "PortalAwareLight", "PortalAwareRenderer",
+            "LightningStrikeDecorative_Animated", "Screenshaker", "CheckForScroller", "DestroyOnCheckpointRestart",
+            "PlayOnAwakeTracker", "RemoteWeaponEffectMarker", "CosmeticProjectileFlight", "RemoteMuzzleLightFade",
+            "RemoteEnemyExplosionLifetime", "SpriteController", "CopyLineRenderer", "ElectricityLine", "SpriteGetVariationColor",
+            // Presentation-only helpers found on player projectile prefabs (atlas):
+            "PortalAwareParticleSystem", "PortalAwareRendererIgnore", "PortalAwareRendererTarget", "CopyColor", "Crossfade",
+            "FloatingPointErrorPreventer", "RemoteProjectileLook"
+        };
+
+        private static readonly List<AudioSource> relayedSources = new List<AudioSource>(4);
+
+        // RandomPitch (playOnEnable) restarts its source through AudioSource.Play().
+        // On the shooter's machine that source sits on a world-space native
+        // effect, so WorldAudioSync already relays it to us when it is a spatial
+        // one-shot (same filter as WorldAudioSync.ShouldSendLocal). Those
+        // sources must stay silent here, or every viewer hears them twice.
+        private static void CollectShooterRelayedSources(GameObject root, List<AudioSource> into)
+        {
+            foreach (var pitch in root.GetComponentsInChildren<RandomPitch>(true))
+            {
+                if (!pitch.playOnEnable) continue;
+                var source = pitch.aud != null ? pitch.aud : pitch.GetComponent<AudioSource>();
+                if (source == null || source.clip == null || source.loop || source.spatialBlend < 0.05f || source.clip.length > 8f) continue;
+                if (!into.Contains(source)) into.Add(source);
+            }
+        }
+
+        private static void PrepareVisualOnly(GameObject instance)
+        {
+            CollectShooterRelayedSources(instance, relayedSources);
+            foreach (var source in instance.GetComponentsInChildren<AudioSource>(true))
+            {
+                if (relayedSources.Contains(source)) { source.playOnAwake = false; source.enabled = false; continue; }
+                // A remote shot is never a 2D sound for this viewer.
+                if (source.spatialBlend < 1f) { source.spatialBlend = 1f; source.maxDistance = Mathf.Min(source.maxDistance, 80f); }
+            }
+            relayedSources.Clear();
+            foreach (var controller in instance.GetComponentsInChildren<ExplosionController>(true)) controller.tryIgniteGasoline = false;
+            var scripts = instance.GetComponentsInChildren<MonoBehaviour>(true);
+            for (var i = scripts.Length - 1; i >= 0; i--)
+            {
+                var script = scripts[i];
+                if (script == null || visualOnlyScripts.Contains(script.GetType().Name)) continue;
+                try { DestroyImmediate(script); } catch { }
+                if (script != null) script.enabled = false; // kept alive by a RequireComponent dependency
+            }
+            foreach (var collider in instance.GetComponentsInChildren<Collider>(true))
+                if (collider.GetComponent<Explosion>() == null) collider.enabled = false;
+            foreach (var body in instance.GetComponentsInChildren<Rigidbody>(true))
+            {
+                body.isKinematic = true;
+                body.useGravity = false;
+                body.detectCollisions = false;
+            }
+            // The game draws the shooter's own flashes with the weapon camera,
+            // over everything. A teammate's flash is part of the world.
+            foreach (var part in instance.GetComponentsInChildren<Transform>(true))
+                if (part.gameObject.layer == AlwaysOnTopLayer) part.gameObject.layer = 0;
+            if (instance.GetComponentInChildren<SpriteController>(true) != null) instance.AddComponent<RemoteSpriteEnd>();
+        }
+        private const int AlwaysOnTopLayer = 13;
+
+        // Spawns a native hit/impact effect for presentation only. Effects that
+        // carry an Explosion go through the harmless explosion path.
+        internal static GameObject SpawnHarmlessEffect(GameObject prefab, Vector3 point, Quaternion rotation, float lifetime)
+        {
+            if (prefab == null) return null;
+            if (prefab.GetComponentInChildren<Explosion>(true) != null) return SpawnCosmeticExplosion(prefab, point, rotation, 0f);
+            var guard = new GameObject("Bloodlink inactive remote hit"); guard.SetActive(false);
+            GameObject effect = null;
+            try
+            {
+                effect = Instantiate(prefab, point, rotation, guard.transform);
+                effect.AddComponent<RemoteWeaponEffectMarker>();
+                PrepareVisualOnly(effect);
+                effect.transform.SetParent(null, true); effect.SetActive(true);
+                Destroy(effect, Mathf.Clamp(lifetime, .1f, 10f));
+                Core.BloodlinkPlugin.Instance?.TrackReplaySpawn(effect.transform);
+                return effect;
+            }
+            catch (Exception error)
+            {
+                if (effect != null) Destroy(effect);
+                Core.BloodlinkPlugin.Instance?.LogPresentationWarning("Remote hit effect presentation failed: " + error.Message);
+                return null;
+            }
+            finally { Destroy(guard); }
+        }
+
+        // Native Explosion in its harmless mode: harmless gates OnTriggerEnter
+        // and portal overlaps, Collide is refused by RemoteWeaponExplosionCollideGuard,
+        // and all damage/push values are zeroed. Growth, light, chunks and fade
+        // stay native; RemoteEnemyExplosionLifetime is the watchdog.
+        internal static GameObject SpawnCosmeticExplosion(GameObject prefab, Vector3 position, Quaternion rotation, float reportedMaxSize)
+        {
+            if (prefab == null) return null;
+            var authored = prefab.GetComponentInChildren<Explosion>(true);
+            if (authored == null) return null;
+            var multiplier = reportedMaxSize > 0f && authored.maxSize > 0f ? Mathf.Clamp(reportedMaxSize / authored.maxSize, .25f, 4f) : 1f;
+            var guard = new GameObject("Bloodlink inactive remote explosion"); guard.SetActive(false);
+            GameObject instance = null;
+            try
+            {
+                instance = Instantiate(prefab, position, rotation, guard.transform);
+                instance.name = "Bloodlink remote weapon explosion";
+                instance.AddComponent<RemoteWeaponEffectMarker>();
+                var effects = instance.GetComponentsInChildren<Explosion>(true);
+                float radius = 0f;
+                foreach (var effect in effects)
+                {
+                    effect.harmless = true; effect.enemy = false; effect.damage = 0; effect.playerDamageOverride = 0;
+                    effect.enemyDamageMultiplier = 0f; effect.pushForceMultiplier = 0f; effect.sourceWeapon = null;
+                    effect.ignite = false; effect.friendlyFire = false; effect.ultrabooster = false; effect.boosted = false;
+                    effect.playerProjectileForceDirection = null;
+                    effect.maxSize *= multiplier;
+                    radius = Mathf.Max(radius, effect.maxSize * Explosion.globalSizeMulti);
+                }
+                PrepareVisualOnly(instance);
+                instance.AddComponent<Enemies.RemoteEnemyExplosionLifetime>().Prepare(effects, Mathf.Max(.5f, radius));
+                instance.transform.SetParent(null, true); instance.SetActive(true);
+                Core.BloodlinkPlugin.Instance?.TrackReplaySpawn(instance.transform);
+                return instance;
+            }
+            catch (Exception error)
+            {
+                if (instance != null) Destroy(instance);
+                Core.BloodlinkPlugin.Instance?.LogPresentationWarning("Remote weapon explosion presentation failed: " + error.Message);
+                return null;
+            }
+            finally { Destroy(guard); }
+        }
+
+        private readonly List<GameObject> remotePellets = new List<GameObject>();
+        private void PlayShotgunPellets(GameObject weapon, byte variation, Quaternion aim, byte charge)
+        {
+            var shotgun = PlayerWeaponResources.Find<Shotgun>(variation);
+            if (shotgun == null || shotgun.bullet == null) return;
+            // Shotgun.Shoot: 12 pellets; pump (variation 1) fires 10/16/24 by
+            // charge with spread /1.5, x1, x2; an overpumped shot (3) fires no
+            // pellets and its explosion arrives as a WeaponExplosion record.
+            int count = 12; float spreadScale = 1f;
+            if (variation == 1)
+            {
+                switch (charge)
+                {
+                    case 0: count = 10; spreadScale = 1f / 1.5f; break;
+                    case 1: count = 16; break;
+                    case 2: count = 24; spreadScale = 2f; break;
+                    default: count = 0; break;
+                }
+            }
+            if (count == 0) return;
+            var projectile = shotgun.bullet.GetComponent<Projectile>();
+            float speed = projectile != null && projectile.speed > 1f ? projectile.speed : 250f;
+            float spread = Mathf.Max(0f, shotgun.spread) * spreadScale;
+            // Pellet impacts: the native explosionEffect when it is a pure hit
+            // effect. An Explosion would already be relayed by the shooter.
+            var impact = projectile != null && projectile.explosionEffect != null &&
+                projectile.explosionEffect.GetComponentInChildren<Explosion>(true) == null ? projectile.explosionEffect : null;
+            for (var i = remotePellets.Count - 1; i >= 0; i--) if (remotePellets[i] == null) remotePellets.RemoveAt(i);
+            Vector3 origin = weapon.transform.position + aim * Vector3.forward * .35f;
+            for (int i = 0; i < count && remotePellets.Count < 48; i++)
+            {
+                // Same per-pellet random rotation the native Shotgun.Shoot applies.
+                var rotation = aim * Quaternion.Euler(UnityEngine.Random.Range(-spread, spread), UnityEngine.Random.Range(-spread, spread), UnityEngine.Random.Range(-spread, spread));
+                var direction = rotation * Vector3.forward;
+                var pellet = InstantiateCosmeticProjectile(shotgun.bullet, origin, rotation, direction * speed, Vector3.zero, Vector3.zero,
+                    1f, "Bloodlink Remote Pellet " + PlayerId);
+                if (pellet == null) continue;
+                pellet.GetComponent<CosmeticProjectileFlight>().SetImpact(CosmeticImpact.Vanish, 0f, i < 6 ? impact : null);
+                remotePellets.Add(pellet);
+            }
+        }
+
+        private void PlayHammerImpact(byte variation, byte detail, Vector3 point, Quaternion aim)
+        {
+            var hammer = PlayerWeaponResources.Find<ShotgunHammer>(variation, true);
+            if (hammer == null || hammer.hitImpactParticle == null || hammer.hitImpactParticle.Length == 0) return;
+            var tier = Mathf.Clamp(detail & 3, 0, hammer.hitImpactParticle.Length - 1);
+            SpawnHarmlessEffect(hammer.hitImpactParticle[tier], point, aim, 3f);
+        }
+
+        private static void TrimInstances(List<GameObject> instances, int maximum)
+        {
+            for (var i = instances.Count - 1; i >= 0; i--)
+                if (instances[i] == null) instances.RemoveAt(i);
+            while (instances.Count >= maximum)
+            {
+                if (instances[0] != null) Destroy(instances[0]);
+                instances.RemoveAt(0);
+            }
         }
 
         private static GameObject InstantiateCosmeticProjectile(GameObject prefab, Vector3 position, Quaternion rotation,
             Vector3 velocity, Vector3 gravity, Vector3 angularVelocity, float lifetime, string objectName)
         {
             if (prefab == null) return null;
-            var guard = new GameObject("Bloodlink Inactive Projectile Guard");
-            guard.SetActive(false);
-            var instance = Instantiate(prefab, position, rotation, guard.transform);
-            if (instance == null)
+            try
             {
-                Destroy(guard);
+                var template = ProjectileTemplate(prefab);
+                if (template == null) return null;
+                var instance = Instantiate(template, position, rotation);
+                instance.name = objectName;
+                var flight = instance.GetComponent<CosmeticProjectileFlight>();
+                flight.Initialize(velocity, gravity, angularVelocity, lifetime);
+                instance.SetActive(true);
+                Core.BloodlinkPlugin.Instance?.TrackReplaySpawn(flight);
+                return instance;
+            }
+            catch (Exception error)
+            {
+                Core.BloodlinkPlugin.Instance?.LogPresentationWarning("Remote projectile presentation failed: " + error.Message);
                 return null;
             }
-            instance.name = objectName;
-            instance.SetActive(false);
-            foreach (var behaviour in instance.GetComponentsInChildren<Behaviour>(true)) behaviour.enabled = false;
-            foreach (var collider in instance.GetComponentsInChildren<Collider>(true)) collider.enabled = false;
-            foreach (var body in instance.GetComponentsInChildren<Rigidbody>(true))
-            {
-                body.isKinematic = true;
-                body.useGravity = false;
-                body.velocity = Vector3.zero;
-                body.angularVelocity = Vector3.zero;
-            }
-            foreach (var audio in instance.GetComponentsInChildren<AudioSource>(true))
-            {
-                audio.Stop();
-                audio.enabled = false;
-            }
-            foreach (var renderer in instance.GetComponentsInChildren<Renderer>(true)) renderer.enabled = true;
-            var flight = instance.AddComponent<CosmeticProjectileFlight>();
-            flight.Initialize(velocity, gravity, angularVelocity, lifetime);
-            instance.transform.SetParent(null, true);
-            Destroy(guard);
-            instance.SetActive(true);
-            return instance;
         }
 
-        private static void PlayMuzzleFlash(GameObject weapon, byte slot, byte fireKind, Quaternion aimRotation)
+        // Stripping a native projectile down to what can be seen is the costly
+        // part. It is done once per prefab; every shot copies the result.
+        private static readonly Dictionary<GameObject, GameObject> projectileTemplates = new Dictionary<GameObject, GameObject>();
+        private static GameObject templateHolder;
+        private static readonly Dictionary<GameObject, GameObject> flashTemplates = new Dictionary<GameObject, GameObject>();
+        internal static void ClearProjectileTemplates()
+        {
+            projectileTemplates.Clear(); flashTemplates.Clear();
+            if (templateHolder != null) Destroy(templateHolder);
+            templateHolder = null;
+        }
+        private static void EnsureTemplateHolder()
+        {
+            if (templateHolder != null) return;
+            templateHolder = new GameObject("Bloodlink remote projectile templates");
+            templateHolder.SetActive(false);
+            DontDestroyOnLoad(templateHolder);
+        }
+        // The flash fades with the game's own scripts: without them its star
+        // stayed at full size until the copy was destroyed.
+        private static GameObject FlashTemplate(GameObject prefab)
+        {
+            if (flashTemplates.TryGetValue(prefab, out var template)) return template;
+            EnsureTemplateHolder();
+            flashTemplates[prefab] = null; // never retried, as above
+            GameObject instance = null;
+            try
+            {
+                instance = Instantiate(prefab, templateHolder.transform);
+                instance.SetActive(false);
+                instance.name = prefab.name;
+                PrepareVisualOnly(instance);
+                // The shot's sound is played once by PlayPrefabOneShots.
+                foreach (var audio in instance.GetComponentsInChildren<AudioSource>(true)) { audio.playOnAwake = false; audio.enabled = false; }
+                foreach (var particle in instance.GetComponentsInChildren<ParticleSystem>(true)) { var main = particle.main; main.playOnAwake = true; }
+                instance.AddComponent<RemoteWeaponEffectMarker>();
+                instance.AddComponent<RemoteMuzzleLightFade>();
+                flashTemplates[prefab] = instance;
+                return instance;
+            }
+            catch { if (instance != null) Destroy(instance); throw; }
+        }
+        private static GameObject ProjectileTemplate(GameObject prefab)
+        {
+            if (projectileTemplates.TryGetValue(prefab, out var template)) return template;
+            EnsureTemplateHolder();
+            // Never retried: a prefab that fails once fails on every shot.
+            projectileTemplates[prefab] = null;
+            GameObject instance = null;
+            try
+            {
+                instance = Instantiate(prefab, templateHolder.transform);
+                instance.SetActive(false);
+                instance.AddComponent<RemoteWeaponEffectMarker>();
+                RemoteProjectileLook.Read(instance);
+                // Gameplay scripts (Grenade, Nail, Harpoon, Magnet, Zapper...) are
+                // destroyed before activation: their Awake would register the copy
+                // with ObjectTracker/WeaponCharges and their collisions deal damage.
+                PrepareVisualOnly(instance);
+                foreach (var behaviour in instance.GetComponentsInChildren<Behaviour>(true))
+                {
+                    if (behaviour is MonoBehaviour) continue; // already filtered above
+                    if (behaviour is Light) continue; // keep the authored glow (rocket, core, nail)
+                    // Keep authored model/sprite animation running; never fire its events.
+                    if (behaviour is Animator animator) { animator.fireEvents = false; animator.applyRootMotion = false; continue; }
+                    if (behaviour is AudioSource source)
+                    {
+                        // Loops (rocket engine, saw hum) are never relayed as world
+                        // audio, so the native looping source plays here; one-shots
+                        // either come through world audio or are not part of flight.
+                        if (source.loop && source.playOnAwake) continue;
+                        source.Stop();
+                        source.enabled = false;
+                        continue;
+                    }
+                    behaviour.enabled = false;
+                }
+                // Keep the prefab's authored renderer states. Forcing every renderer on
+                // showed placeholder/disabled sprites as flat "PNG" cards. Only when the
+                // prefab relies on its (destroyed) gameplay script to reveal the model
+                // later, reveal its 3D renderers - never its sprite cards.
+                bool anyVisible = false;
+                foreach (var renderer in instance.GetComponentsInChildren<Renderer>(true))
+                    if (renderer.enabled && !(renderer is SpriteRenderer)) { anyVisible = true; break; }
+                if (!anyVisible)
+                    foreach (var renderer in instance.GetComponentsInChildren<Renderer>(true))
+                        if (!(renderer is SpriteRenderer)) renderer.enabled = true;
+                instance.AddComponent<CosmeticProjectileFlight>();
+                projectileTemplates[prefab] = instance;
+                return instance;
+            }
+            catch { if (instance != null) Destroy(instance); throw; }
+        }
+
+        private void PlayMuzzleFlash(GameObject weapon, byte slot, byte variation, byte fireKind, Quaternion aimRotation, bool alternate)
         {
             if (weapon == null) return;
-            var behaviours = weapon.GetComponentsInChildren<Behaviour>(true);
             GameObject flashPrefab = null;
-            Transform muzzle = null;
-            for (var i = 0; i < behaviours.Length; i++)
+            Transform muzzle = weapon.transform;
+            switch (slot)
             {
-                var behaviour = behaviours[i];
-                if (behaviour == null) continue;
-                var type = behaviour.GetType();
-                var typeName = type.Name;
-                var belongsToWeapon = (slot == 1 && typeName == "Revolver")
-                    || (slot == 2 && typeName == "Shotgun")
-                    || (slot == 3 && typeName == "Nailgun")
-                    || (slot == 4 && typeName == "Railcannon")
-                    || (slot == 5 && typeName == "RocketLauncher");
-                if (!belongsToWeapon) continue;
-
-                var flashField = AccessTools.Field(type, slot == 3 && fireKind == 7 ? "muzzleFlash2" : "muzzleFlash");
-                if (flashField != null) flashPrefab = flashField.GetValue(behaviour) as GameObject;
-
-                var pointField = AccessTools.Field(type, "shootPoint");
-                if (pointField != null) muzzle = pointField.GetValue(behaviour) as Transform;
-                if (muzzle == null)
-                {
-                    pointField = AccessTools.Field(type, "shootPoints");
-                    var points = pointField != null ? pointField.GetValue(behaviour) as Transform[] : null;
-                    if (points != null && points.Length > 0) muzzle = points[0];
-                    if (muzzle == null)
-                    {
-                        var gameObjectPoints = pointField != null ? pointField.GetValue(behaviour) as GameObject[] : null;
-                        if (gameObjectPoints != null && gameObjectPoints.Length > 0)
-                        {
-                            var barrelField = AccessTools.Field(type, "barrelNum");
-                            var barrel = barrelField != null ? (int)barrelField.GetValue(behaviour) : 0;
-                            barrel = Mathf.Clamp(barrel, 0, gameObjectPoints.Length - 1);
-                            if (gameObjectPoints[barrel] != null) muzzle = gameObjectPoints[barrel].transform;
-                        }
-                    }
-                }
-                if (muzzle == null && slot == 1)
-                {
-                    var barrelField = AccessTools.Field(type, "gunBarrel");
-                    var barrelObject = barrelField != null ? barrelField.GetValue(behaviour) as GameObject : null;
-                    if (barrelObject != null) muzzle = barrelObject.transform;
-                }
-                if (slot == 5 && fireKind == 9)
-                {
-                    var sprayField = AccessTools.Field(type, "napalmMuzzleFlashParticles");
-                    var spray = sprayField != null ? sprayField.GetValue(behaviour) as ParticleSystem : null;
-                    if (spray != null)
-                    {
-                        if (muzzle == null) muzzle = spray.transform;
-                        spray.transform.SetPositionAndRotation(muzzle.position, aimRotation);
-                        spray.Play(true);
-                        return;
-                    }
-                }
-                break;
+                case 2:
+                    // The hammer has no muzzle flash; its impact is presented separately.
+                    if (alternate) return;
+                    var shotgun = PlayerWeaponResources.Find<Shotgun>(variation);
+                    if (shotgun != null && fireKind != 4) flashPrefab = shotgun.muzzleFlash;
+                    break;
+                case 3:
+                    var nailgun = PlayerWeaponResources.Find<Nailgun>(variation, alternate);
+                    // Magnet and zapper shots have no muzzle flash natively.
+                    if (fireKind == 7) return;
+                    if (nailgun != null) flashPrefab = nailgun.muzzleFlash;
+                    break;
+                case 5:
+                    var launcher = PlayerWeaponResources.Find<RocketLauncher>(variation);
+                    if (launcher != null && fireKind != 9) flashPrefab = launcher.muzzleFlash;
+                    break;
             }
 
-            if (muzzle == null) muzzle = weapon.transform;
             if (flashPrefab != null)
             {
                 PlayPrefabOneShots(flashPrefab, muzzle.position);
-                var flash = Instantiate(flashPrefab, muzzle.position, aimRotation);
-                foreach (var audio in flash.GetComponentsInChildren<AudioSource>(true))
-                {
-                    audio.Stop();
-                    audio.enabled = false;
-                }
-                foreach (var collider in flash.GetComponentsInChildren<Collider>(true)) collider.enabled = false;
-                foreach (var body in flash.GetComponentsInChildren<Rigidbody>(true))
-                {
-                    body.isKinematic = true;
-                    body.useGravity = false;
-                }
-                foreach (var particle in flash.GetComponentsInChildren<ParticleSystem>(true)) particle.Play(true);
-                Destroy(flash, 1.25f);
+                var template = FlashTemplate(flashPrefab);
+                if (template == null) return;
+                var flash = Instantiate(template, muzzle.position, aimRotation);
+                flash.GetComponent<RemoteWeaponEffectMarker>().OwnerPlayerId = PlayerId;
+                flash.SetActive(true);
+                Core.BloodlinkPlugin.Instance?.TrackReplaySpawn(flash.transform);
+                Destroy(flash, 1.25f); // the native fade normally ends it first
                 return;
             }
 
@@ -612,41 +966,123 @@ namespace ULTRAKILL.Bloodlink.Players
             Destroy(lightObject, 0.08f);
         }
 
+        // The shooter hears these from their first-person gun AudioSources,
+        // which sit under the local player and are never relayed as world audio.
+        private void PlayWeaponSound(Vector3 position, byte slot, byte variation, byte fireKind, bool alternate, byte detail)
+        {
+            switch (slot)
+            {
+                case 1:
+                {
+                    var revolver = PlayerWeaponResources.Find<Revolver>(variation, alternate) ?? PlayerWeaponResources.Find<Revolver>(variation);
+                    if (revolver == null) return;
+                    if (fireKind == 0)
+                    {
+                        if (revolver.gunShots != null && revolver.gunShots.Length > 0)
+                            PlayClip(revolver.gunShots[UnityEngine.Random.Range(0, revolver.gunShots.Length)], position, .55f, UnityEngine.Random.Range(.9f, 1.1f));
+                    }
+                    else
+                    {
+                        if (revolver.superGunSound != null) PlayClip(revolver.superGunSound.clip, position, revolver.superGunSound.volume, revolver.superGunSound.pitch);
+                        if (variation == 2 && revolver.twirlShotSound != null) PlayPrefabOneShots(revolver.twirlShotSound, position);
+                    }
+                    break;
+                }
+                case 2:
+                {
+                    if (alternate)
+                    {
+                        var hammer = PlayerWeaponResources.Find<ShotgunHammer>(variation, true);
+                        if (hammer == null) return;
+                        if (fireKind == 10 && hammer.hitSound != null) PlayClip(hammer.hitSound.clip, position, hammer.hitSound.volume, hammer.hitSound.pitch);
+                        else if ((fireKind == 3 || fireKind == 4) && hammer.nadeSpawnSound != null) PlayClip(hammer.nadeSpawnSound.clip, position, hammer.nadeSpawnSound.volume, 1f);
+                        return;
+                    }
+                    var shotgun = PlayerWeaponResources.Find<Shotgun>(variation);
+                    if (shotgun == null || shotgun.shootSound == null) return;
+                    var pitch = UnityEngine.Random.Range(.95f, 1.05f);
+                    if (fireKind == 3) pitch = UnityEngine.Random.Range(.75f, .85f);
+                    else if (fireKind == 2 && variation == 1)
+                        pitch = detail == 0 ? UnityEngine.Random.Range(1.15f, 1.25f) : detail == 1 ? UnityEngine.Random.Range(.95f, 1.05f) : UnityEngine.Random.Range(.75f, .85f);
+                    PlayClip(shotgun.shootSound, position, .45f, pitch);
+                    break;
+                }
+                case 3:
+                {
+                    if (fireKind != 7) return; // nail shots: the muzzle flash prefab carries the sound
+                    var nailgun = PlayerWeaponResources.Find<Nailgun>(variation, alternate) ?? PlayerWeaponResources.Find<Nailgun>(variation);
+                    if (nailgun != null && nailgun.magnetShotSound != null) PlayClip(nailgun.magnetShotSound.clip, position, nailgun.magnetShotSound.volume, nailgun.magnetShotSound.pitch);
+                    break;
+                }
+                case 4:
+                {
+                    var rail = PlayerWeaponResources.Find<Railcannon>(variation);
+                    if (rail != null) PlayPrefabOneShots(rail.fireSound, position);
+                    break;
+                }
+                case 5:
+                {
+                    if (fireKind == 9) return;
+                    var launcher = PlayerWeaponResources.Find<RocketLauncher>(variation);
+                    var source = launcher != null ? launcher.GetComponent<AudioSource>() : null;
+                    if (source != null) PlayClip(source.clip, position, source.volume, fireKind == 8 ? UnityEngine.Random.Range(.6f, .8f) : UnityEngine.Random.Range(.9f, 1.1f));
+                    break;
+                }
+            }
+        }
+
         private static void PlayPrefabOneShots(GameObject prefab, Vector3 position)
         {
             if (prefab == null) return;
             var sources = prefab.GetComponentsInChildren<AudioSource>(true);
+            CollectShooterRelayedSources(prefab, relayedSources);
             var played = 0;
             for (var i = 0; i < sources.Length && played < 4; i++)
             {
                 var template = sources[i];
-                if (template == null || template.clip == null || template.loop) continue;
-                var soundObject = new GameObject("Bloodlink spatial sound");
-                soundObject.transform.position = position;
-                var source = soundObject.AddComponent<AudioSource>();
-                source.clip = template.clip;
-                source.volume = Mathf.Clamp01(template.volume);
-                source.pitch = Mathf.Clamp(template.pitch, 0.25f, 3f);
-                source.spatialBlend = 1f;
-                source.minDistance = Mathf.Max(0.1f, template.minDistance);
-                source.maxDistance = Mathf.Max(source.minDistance + 0.1f, Mathf.Min(80f, template.maxDistance));
-                source.rolloffMode = template.rolloffMode;
-                source.dopplerLevel = 0f;
-                source.Play();
-                Destroy(soundObject, Mathf.Max(0.25f, template.clip.length / Mathf.Max(0.25f, Mathf.Abs(source.pitch)) + 0.2f));
+                if (template == null || template.clip == null || template.loop || relayedSources.Contains(template)) continue;
+                PlayClip(template.clip, position, template.volume, template.pitch, template.minDistance, template.maxDistance, template.rolloffMode);
                 played++;
             }
+            relayedSources.Clear();
         }
 
-        private void UpdateWeaponRecoil()
+        private static void PlayClip(AudioClip clip, Vector3 position, float volume, float pitch,
+            float minDistance = 1f, float maxDistance = 80f, AudioRolloffMode rolloff = AudioRolloffMode.Logarithmic)
+        {
+            if (clip == null) return;
+            // Built inactive with playOnAwake and then activated: AudioSource.Play()
+            // is patched for world-audio relay and would echo this remote sound
+            // back to every other player as if this viewer had made it.
+            var soundObject = new GameObject("Bloodlink remote weapon sound");
+            soundObject.SetActive(false);
+            soundObject.transform.position = position;
+            var source = soundObject.AddComponent<AudioSource>();
+            source.clip = clip;
+            source.volume = Mathf.Clamp01(volume);
+            source.pitch = Mathf.Clamp(pitch, 0.25f, 3f);
+            source.spatialBlend = 1f;
+            source.minDistance = Mathf.Max(0.1f, minDistance);
+            source.maxDistance = Mathf.Max(source.minDistance + 0.1f, Mathf.Min(80f, maxDistance));
+            source.rolloffMode = rolloff;
+            source.dopplerLevel = 0f;
+            source.playOnAwake = true;
+            var mixer = MonoSingleton<AudioMixerController>.Instance;
+            if (mixer != null) source.outputAudioMixerGroup = mixer.allGroup;
+            soundObject.SetActive(true);
+            Destroy(soundObject, Mathf.Max(0.25f, clip.length / Mathf.Max(0.25f, Mathf.Abs(source.pitch)) + 0.2f));
+        }
+
+        private void UpdateWeaponRecoil(float elapsed)
         {
             if (recoilingWeapon == null) return;
-            if (Time.unscaledTime >= recoilUntil)
+            recoilRemaining -= elapsed;
+            if (recoilRemaining <= 0f)
             {
                 RestoreWeaponRecoil();
                 return;
             }
-            var remaining = Mathf.Clamp01((recoilUntil - Time.unscaledTime) / 0.075f);
+            var remaining = Mathf.Clamp01(recoilRemaining / 0.075f);
             recoilingWeapon.localPosition = weaponRestPosition + Vector3.back * (0.055f * remaining);
             recoilingWeapon.localRotation = weaponRestRotation * Quaternion.Euler(-5f * remaining, 0f, 0f);
         }
@@ -659,7 +1095,7 @@ namespace ULTRAKILL.Bloodlink.Players
                 recoilingWeapon.localRotation = weaponRestRotation;
             }
             recoilingWeapon = null;
-            recoilUntil = 0f;
+            recoilRemaining = 0f;
         }
 
         private void Apply(Vector3 position, Quaternion rotation)
@@ -671,13 +1107,6 @@ namespace ULTRAKILL.Bloodlink.Players
                 position = Vector3.Lerp(transform.position, position, PlayerPositionCorrectionPolicy.RemoteBlend(Time.unscaledDeltaTime));
             hasRenderedPosition = true;
             transform.SetPositionAndRotation(position, Quaternion.Euler(0f, yaw, 0f));
-            var camera = Camera.main;
-            if (camera != null && nameplate != null)
-            {
-                var facing = Quaternion.LookRotation(nameplate.transform.position - camera.transform.position);
-                nameplate.transform.rotation = facing;
-                if (nameplateShadow != null) nameplateShadow.transform.rotation = facing;
-            }
         }
 
         private void Animate(PlayerSnapshot state)
@@ -693,10 +1122,17 @@ namespace ULTRAKILL.Bloodlink.Players
             var bigWeapon = state.WeaponSlot >= 3;
             // A stale lifecycle packet can leave the death flag set after health was
             // restored. Do not pin the V1 locomotion blend tree to idle in that case.
-            var dead = (state.MovementFlags & 4) != 0 && state.Health == 0;
+            var dead = (state.MovementFlags & 4) != 0 || state.Health == 0;
             if (lastDeadState != (dead ? 1 : 0))
             {
                 lastDeadState = dead ? 1 : 0;
+                deathPoseActive = dead;
+                if (dead) deathStartedAt = Time.unscaledTime;
+                else if (modelRoot != null)
+                {
+                    modelRoot.localPosition = standingModelPosition;
+                    modelRoot.localRotation = modelBaseLocalRotation;
+                }
                 foreach (var animator in animators)
                 {
                     SetBoolIfPresent(animator, "Dead", dead);
@@ -746,8 +1182,25 @@ namespace ULTRAKILL.Bloodlink.Players
                     }
                 }
             }
+            if (dead)
+            {
+                UpdateDeathPose();
+                return;
+            }
             UpdateModelFacing(state, sliding);
             ApplyRemoteAim(state.ViewRotation, bigWeapon);
+        }
+
+        internal void MarkAuthoritativeBlood() { authoritativeBloodUntil = Time.unscaledTime + 0.25f; }
+
+        private void UpdateDeathPose()
+        {
+            if (!deathPoseActive || modelRoot == null) return;
+            // The shipped V1 locomotion controller has no guaranteed death state.
+            // Animate a deterministic collapse as well as any native death trigger.
+            var progress = Mathf.SmoothStep(0f, 1f, (Time.unscaledTime - deathStartedAt) / 0.55f);
+            modelRoot.localPosition = standingModelPosition + Vector3.down * (0.75f * progress);
+            modelRoot.localRotation = modelBaseLocalRotation * Quaternion.Euler(0f, 0f, 85f * progress);
         }
 
         private void UpdateModelFacing(PlayerSnapshot state, bool sliding)
@@ -761,10 +1214,10 @@ namespace ULTRAKILL.Bloodlink.Players
             modelRoot.rotation = Quaternion.Slerp(modelRoot.rotation, target, 1f - Mathf.Exp(-12f * Time.unscaledDeltaTime));
         }
 
-        private void UpdateAnimationLayers()
+        private void UpdateAnimationLayers(float elapsed)
         {
             if (landingLayerWeight <= 0f) return;
-            landingLayerWeight = Mathf.MoveTowards(landingLayerWeight, 0f, Time.unscaledDeltaTime * 3f);
+            landingLayerWeight = Mathf.MoveTowards(landingLayerWeight, 0f, elapsed * 3f);
             foreach (var animator in animators)
                 if (animator != null && animator.layerCount > 1) animator.SetLayerWeight(1, landingLayerWeight);
         }

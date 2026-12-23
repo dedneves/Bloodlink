@@ -14,6 +14,17 @@ namespace ULTRAKILL.Bloodlink.Enemies
     internal sealed class RemotePlayerTargetProxy : MonoBehaviour, ITarget
     {
         private static readonly List<RemotePlayerTargetProxy> activeTargets = new List<RemotePlayerTargetProxy>(4);
+        // Every living proxy, disabled ones included. The game asks for an
+        // enemy's target several times a frame; three references compared here
+        // replace a component lookup each time.
+        private static readonly List<RemotePlayerTargetProxy> proxies = new List<RemotePlayerTargetProxy>(4);
+        private Transform root;
+        internal static RemotePlayerTargetProxy At(Transform target)
+        {
+            for (int i = 0; i < proxies.Count; i++)
+                if (ReferenceEquals(proxies[i].root, target)) return proxies[i];
+            return null;
+        }
         private static int legacySelectionCursor;
         private CancellationTokenSource registrationLifetime;
         private Transform headTarget;
@@ -26,8 +37,21 @@ namespace ULTRAKILL.Bloodlink.Enemies
         private bool snapshotIsFresh;
         private bool isDead;
 
+        // Arena recovery is for player placement. Using its NavMesh/door test
+        // in ITarget.Type also hid living players from portal vision in Fraud.
+        // Enemies keep ITarget references; a proxy destroyed when a player left or
+        // respawned threw NullReferenceException from isActiveAndEnabled inside
+        // native vision (ZombieProjectiles.VisionUpdate), breaking that enemy's AI.
+        private bool IsValidTarget => this != null && isActiveAndEnabled && hasSnapshot && snapshotIsFresh && !isDead;
+        private EnemyTarget legacyTarget;
+        // V2's aim, the Malicious Face's beam and the Minotaur's hammer read
+        // target.rigidbody without asking whether there is one: aiming at a
+        // teammate failed on every frame. This body only carries the velocity.
+        private Rigidbody motion;
+        internal EnemyTarget LegacyTarget => legacyTarget ?? (legacyTarget = new EnemyTarget(transform) { isPlayer = true, rigidbody = motion });
         public int Id => unchecked((int)(0x80000000u | (playerId & 0x7fffffffu)));
-        public TargetType Type => hasSnapshot && snapshotIsFresh && !isDead ? TargetType.PLAYER : TargetType.GLASS;
+        internal uint PlayerId => playerId;
+        public TargetType Type => IsValidTarget ? TargetType.PLAYER : TargetType.GLASS;
         public EnemyIdentifier EID => null;
         public GameObject GameObject => gameObject;
         public Rigidbody Rigidbody => null;
@@ -35,16 +59,23 @@ namespace ULTRAKILL.Bloodlink.Enemies
         public Vector3 Position { get; private set; }
         public Vector3 HeadPosition { get; private set; }
         public Vector3 Velocity => snapshotVelocity;
+        internal Transform HeadTransform => headTarget != null ? headTarget : transform;
+        internal bool ValidForLegacyTarget => IsValidTarget;
         public bool IsGrounded => (movementFlags & 8) != 0;
+        internal bool IsSliding => (movementFlags & 2) != 0;
 
         private byte movementFlags;
 
         private void Awake()
         {
+            root = transform; proxies.Add(this);
             var head = new GameObject("Bloodlink Remote Player Aim Point");
             head.transform.SetParent(transform, false);
             head.transform.localPosition = Vector3.up * 1.35f;
             headTarget = head.transform;
+            motion = gameObject.AddComponent<Rigidbody>();
+            motion.useGravity = false; motion.drag = 0f; motion.detectCollisions = false;
+            motion.constraints = RigidbodyConstraints.FreezeRotation; motion.interpolation = RigidbodyInterpolation.None;
         }
 
         private void OnEnable()
@@ -65,6 +96,8 @@ namespace ULTRAKILL.Bloodlink.Enemies
             isDead = (state.MovementFlags & 4) != 0 || state.Health == 0;
             hasSnapshot = true;
             UpdateCachedTransformData();
+            transform.SetPositionAndRotation(Position, snapshotRotation);
+            motion.velocity = isDead || !isFresh ? Vector3.zero : snapshotVelocity;
         }
 
         private void Update()
@@ -75,6 +108,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
                 portalManager.TargetTracker.RegisterTarget(this, registrationLifetime.Token);
             }
             UpdateCachedTransformData();
+            if (hasSnapshot) transform.SetPositionAndRotation(Position, snapshotRotation);
         }
 
         public void SetData(ref TargetData data)
@@ -114,7 +148,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
             {
                 var index = (start + i) % count;
                 var candidate = activeTargets[index];
-                if (candidate == null || !candidate.hasSnapshot || !candidate.snapshotIsFresh || candidate.isDead) continue;
+                if (candidate == null || !candidate.IsValidTarget) continue;
                 target = candidate;
                 legacySelectionCursor = (index + 1) % count;
                 return true;
@@ -129,7 +163,7 @@ namespace ULTRAKILL.Bloodlink.Enemies
 
         private void OnDestroy()
         {
-            activeTargets.Remove(this);
+            activeTargets.Remove(this); proxies.Remove(this);
             if (registrationLifetime == null) return;
             registrationLifetime.Cancel();
             registrationLifetime.Dispose();

@@ -6,6 +6,7 @@ namespace ULTRAKILL.Bloodlink.Networking
 {
     public sealed class EnemyDamageState
     {
+        public string Scene;
         public uint NetworkId;
         public uint Frame;
         public uint StableKey;
@@ -26,6 +27,7 @@ namespace ULTRAKILL.Bloodlink.Networking
             using (var stream = new MemoryStream(49))
             using (var writer = new BinaryWriter(stream))
             {
+                writer.Write(state.Scene ?? string.Empty);
                 writer.Write(state.NetworkId);
                 writer.Write(state.Frame);
                 writer.Write(state.StableKey);
@@ -43,12 +45,13 @@ namespace ULTRAKILL.Bloodlink.Networking
 
         public static EnemyDamageState Decode(byte[] payload)
         {
-            if (payload == null || payload.Length < 55 || payload.Length > 4151) throw new InvalidDataException("Invalid authoritative enemy damage state length.");
+            if (payload == null || payload.Length < 56 || payload.Length > 4280) throw new InvalidDataException("Invalid authoritative enemy damage state length.");
             using (var stream = new MemoryStream(payload, false))
             using (var reader = new BinaryReader(stream))
             {
                 var state = new EnemyDamageState
                 {
+                    Scene = reader.ReadString(),
                     NetworkId = reader.ReadUInt32(),
                     Frame = reader.ReadUInt32(),
                     StableKey = reader.ReadUInt32(),
@@ -68,7 +71,7 @@ namespace ULTRAKILL.Bloodlink.Networking
 
         private static void Validate(EnemyDamageState state)
         {
-            if (state == null || state.NetworkId == 0 || state.Frame == 0 || state.EnemyType < 0 ||
+            if (state == null || string.IsNullOrWhiteSpace(state.Scene) || System.Text.Encoding.UTF8.GetByteCount(state.Scene) > 128 || state.NetworkId == 0 || state.Frame == 0 || state.EnemyType < 0 ||
                 !Finite(state.HealthBefore) || state.HealthBefore < 0f || state.HealthBefore > 100000f || (state.ImpactPayload != null && state.ImpactPayload.Length > 4096) ||
                 !Finite(state.Position.x) || !Finite(state.Position.y) || !Finite(state.Position.z) || state.Position.sqrMagnitude > 100000f * 100000f ||
                 !Finite(state.Rotation.x) || !Finite(state.Rotation.y) || !Finite(state.Rotation.z) || !Finite(state.Rotation.w))

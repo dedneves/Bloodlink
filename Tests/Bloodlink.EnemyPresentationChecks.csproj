@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GameManagedDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\ULTRAKILL_Data\Managed</GameManagedDir>
+    <CoreDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\BepInEx\core</CoreDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="EnemyPresentationChecks.cs" />
+    <Compile Include="../Enemies/EnemyReplicationCatalog.cs" />
+    <Compile Include="../Networking/EnemyPresentationCodec.cs" /><Compile Include="../Networking/EnemyAnimatorParameterCodec.cs" />
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)\UnityEngine.CoreModule.dll</HintPath></Reference>
+    <Reference Include="Assembly-CSharp"><HintPath>$(GameManagedDir)\Assembly-CSharp.dll</HintPath></Reference>
+    <Reference Include="Mono.Cecil"><HintPath>$(CoreDir)\Mono.Cecil.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

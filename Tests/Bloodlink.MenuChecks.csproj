@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems><GameManagedDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\ULTRAKILL_Data\Managed</GameManagedDir></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="MenuChecks.cs" /><Compile Include="GameModeAndLocalizationChecks.cs" /><Compile Include="MainMenuLayoutChecks.cs" /><Compile Include="PlayerBloodChecks.cs" />
+    <Compile Include="FriendlyFireChecks.cs" /><Compile Include="NativePauseRoutingChecks.cs" /><Compile Include="MuseumChessRuleChecks.cs" />
+    <Compile Include="../UI/TerminalFlow.cs" Link="TerminalFlow.cs" /><Compile Include="TerminalLabelChecks.cs" /><Compile Include="../UI/MuseumChessLayout.cs" Link="MuseumChessLayout.cs" /><Compile Include="../UI/MainMenuButtonRow.cs" Link="MainMenuButtonRow.cs" />
+    <Compile Include="../UI/BloodlinkLocalization.cs" Link="BloodlinkLocalization.cs" /><Compile Include="../UI/NativePauseRoutingPolicy.cs" Link="NativePauseRoutingPolicy.cs" />
+    <Compile Include="../Core/SecretMissionCatalog.cs" Link="SecretMissionCatalog.cs" /><Compile Include="../Networking/SessionRulesCodec.cs" Link="SessionRulesCodec.cs" /><Compile Include="../Networking/PlayerMovementRuleCodec.cs" Link="PlayerMovementRuleCodec.cs" />
+    <Compile Include="../Networking/ChessArrivalCodec.cs" Link="ChessArrivalCodec.cs" /><Compile Include="../Networking/ChessSessionCodec.cs" Link="ChessSessionCodec.cs" />
+    <Compile Include="../Networking/PlayerBloodCodec.cs" Link="PlayerBloodCodec.cs" /><Compile Include="../Networking/NetworkMessage.cs" Link="NetworkMessage.cs" />
+    <Compile Include="../Combat/FriendlyFirePolicy.cs" Link="FriendlyFirePolicy.cs" /><Compile Include="../Levels/EncounterRecoveryPolicy.cs" Link="EncounterRecoveryPolicy.cs" />
+    <Reference Include="Assembly-CSharp"><HintPath>$(GameManagedDir)\Assembly-CSharp.dll</HintPath></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)\UnityEngine.CoreModule.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="FraudTraversalChecks.cs" />
+    <Compile Include="../Levels/PortalWarpPolicy.cs" Link="PortalWarpPolicy.cs" />
+    <Compile Include="../Levels/LocalViewCulling.cs" Link="LocalViewCulling.cs" />
+    <Compile Include="../Levels/SharedMechanismPolicy.cs" Link="SharedMechanismPolicy.cs" />
+    <Compile Include="../Networking/TraversalClaimCodec.cs" Link="TraversalClaimCodec.cs" />
+  </ItemGroup>
+  <ItemGroup><Compile Include="../Levels/PropRepairPolicy.cs" Link="PropRepairPolicy.cs"/></ItemGroup>
+</Project>

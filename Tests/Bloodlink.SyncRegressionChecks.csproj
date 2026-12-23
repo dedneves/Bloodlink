@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="SyncRegressionChecks.cs" />
+    <Compile Include="../Replays/ReplayStainTimeline.cs" Link="ReplayStainTimeline.cs" />
+    <Compile Include="../Networking/OrderedEffectQueue.cs" />
+    <Compile Include="../Core/FrameWorkBudget.cs" />
+    <Compile Include="../Core/PerformanceTrace.cs" Link="PerformanceTrace.cs" />
+    <Compile Include="../Networking/LatestSpawnQueue.cs" Link="LatestSpawnQueue.cs" />
+    <Compile Include="../Networking/WorldMechanismCodec.cs" Link="WorldMechanismCodec.cs" />
+    <Compile Include="../Networking/HookEventCodec.cs" Link="HookEventCodec.cs" />
+    <Compile Include="../Networking/NativeEventRelayCodec.cs" Link="NativeEventRelayCodec.cs" />
+    <Compile Include="../Levels/NativeEventRelayPolicy.cs" Link="NativeEventRelayPolicy.cs" />
+    <Compile Include="../Levels/JoinScenePolicy.cs" Link="JoinScenePolicy.cs" />
+    <Compile Include="../Networking/TramStateCodec.cs" Link="TramStateCodec.cs" />
+    <Compile Include="../Networking/PuzzleStateCodec.cs" Link="PuzzleStateCodec.cs" />
+    <Compile Include="../Networking/PrimeAttackEffectCodec.cs" Link="PrimeAttackEffectCodec.cs" />
+    <Compile Include="../Networking/EnemyArchetypeKey.cs" Link="EnemyArchetypeKey.cs" />
+    <Compile Include="../Networking/NetworkMessage.cs" Link="NetworkMessage.cs" />
+    <Compile Include="../Networking/WorldEpochPolicy.cs" Link="WorldEpochPolicy.cs" />
+    <Compile Include="../Enemies/EnemyMatchPolicy.cs" Link="EnemyMatchPolicy.cs" />
+    <Compile Include="../Enemies/EnemyProjectileBeamPolicy.cs" Link="EnemyProjectileBeamPolicy.cs" />
+    <Compile Include="../Combat/EnemyDeathPolicy.cs" Link="EnemyDeathPolicy.cs" />
+    <Compile Include="../Levels/DoorClosePolicy.cs" Link="DoorClosePolicy.cs" />
+    <Compile Include="../Levels/EncounterPresence.cs" Link="EncounterPresence.cs" />
+    <Compile Include="../Levels/OutOfWorldPolicy.cs" Link="OutOfWorldPolicy.cs" />
+    <Compile Include="../Core/FrameSpiralPolicy.cs" Link="FrameSpiralPolicy.cs" />
+    <Compile Include="../Players/RemoteSpritePolicy.cs" Link="RemoteSpritePolicy.cs" />
+    <Compile Include="../Enemies/EnemyAnimationSyncPolicy.cs" Link="EnemyAnimationSyncPolicy.cs" />
+  </ItemGroup>
+</Project>

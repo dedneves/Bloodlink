@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="PassageTramChecks.cs" />
+    <Compile Include="../Levels/FraudTvPassage.cs" />
+    <Compile Include="../Levels/FraudTvRoutePolicy.cs" />
+    <Compile Include="../Levels/TramSync.cs" />
+    <Compile Include="../Levels/TramPlaybackPolicy.cs" />
+    <Compile Include="../Networking/TramStateCodec.cs" />
+    <Compile Include="../Networking/TramCommandCodec.cs" />
+    <Compile Include="../Networking/NetworkMessage.cs" />
+    <Compile Include="../Networking/ReliableEventSequenceTracker.cs" />
+    <Compile Include="../Networking/DamageRequestRateLimiter.cs" />
+  </ItemGroup>
+</Project>

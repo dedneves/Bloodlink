@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ExplosionLifecycleChecks.cs" />
+    <Compile Include="../Enemies/ShockwaveSpawnTiming.cs" />
+    <Compile Include="../Enemies/RemoteExplosionLifetimePolicy.cs" Link="RemoteExplosionLifetimePolicy.cs" />
+    <Compile Include="../Enemies/RemoteExplosionIdentityPolicy.cs" Link="RemoteExplosionIdentityPolicy.cs" />
+    <Compile Include="../Enemies/OwnedEffectResources.cs" Link="OwnedEffectResources.cs" />
+  </ItemGroup>
+</Project>

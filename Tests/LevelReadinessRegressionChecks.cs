@@ -10,6 +10,15 @@ internal static partial class Program
 {
     private static void ReadinessSceneIdentityChecks()
     {
+        Assert(LevelSceneReadinessPolicy.IsMainMenu("Main Menu"), "main menu bypasses manual readiness");
+        Assert(!LevelSceneReadinessPolicy.IsMainMenu("Level 0-1"), "campaign keeps READY");
+        Assert(!LevelSceneReadinessPolicy.IsMainMenu(null), "unknown scene is not a menu");
+        Assert(!LevelSceneReadinessPolicy.CanPresentOverlay(true, true, true, true, true), "native loading owns input");
+        Assert(!LevelSceneReadinessPolicy.CanPresentOverlay(true, false, false, true, true), "previous scene cannot show READY");
+        Assert(!LevelSceneReadinessPolicy.CanPresentOverlay(true, false, true, true, false), "campaign waits for player");
+        Assert(LevelSceneReadinessPolicy.CanPresentOverlay(true, false, true, true, true), "loaded campaign displays READY");
+        Assert(LevelSceneReadinessPolicy.CanPresentOverlay(true, false, true, false, false), "noncampaign needs no player");
+        Assert(!LevelSceneReadinessPolicy.CanPresentOverlay(false, false, true, true, true), "dismissed readiness stays hidden");
         Assert(LevelSceneReadinessPolicy.IsFullyLoaded("Main Menu", "Main Menu", null, true, true),
             "Addressables menu key is ready even when the loaded Unity scene uses an asset GUID");
         Assert(LevelSceneReadinessPolicy.IsFullyLoaded("Level 0-1", "Level 0-1", null, true, true),
@@ -28,8 +37,7 @@ internal static partial class Program
 
     private static void ReadinessTransportChecks()
     {
-        int port;
-        using (var probe = new UdpClient(0)) port = ((IPEndPoint)probe.Client.LocalEndPoint).Port;
+        var port = SessionLink.FreePort();
         using (var host = new NetworkService())
         using (var client = new NetworkService())
         {

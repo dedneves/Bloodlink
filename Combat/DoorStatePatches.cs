@@ -7,11 +7,7 @@ namespace ULTRAKILL.Bloodlink.Combat
     [HarmonyPatch(typeof(Door), nameof(Door.Optimize))]
     internal static class CoopKeepRoomsLoadedPatch
     {
-        private static bool Prefix()
-        {
-            var plugin = BloodlinkPlugin.Instance;
-            return plugin == null || !plugin.IsConnected;
-        }
+        private static bool Prefix(Door __instance) => !RoomStreaming.Optimize(__instance);
     }
 
     [HarmonyPatch(typeof(Door), nameof(Door.Open))]
@@ -30,6 +26,18 @@ namespace ULTRAKILL.Bloodlink.Combat
         {
             if ((DoorStateSync.IsApplyingRemote || ItemSync.IsApplyingScenario)) return;
             BloodlinkPlugin.Instance?.BroadcastDoorMutation(__instance, DoorMutation.Open, enemy, skull);
+        }
+    }
+
+    [HarmonyPatch(typeof(DoorController), nameof(DoorController.Close))]
+    internal static class DoorControllerPresencePatch
+    {
+        private static bool Prefix(DoorController __instance)
+        {
+            var plugin = BloodlinkPlugin.Instance;
+            if (plugin == null || !plugin.IsConnected || !plugin.IsHost || __instance == null) return true;
+            var door = __instance.GetComponentInParent<Door>();
+            return door == null || !DoorPresence.AnyLivingPlayerNear(door, plugin.Network);
         }
     }
 

@@ -55,13 +55,13 @@ internal static partial class Program
         var rejected = false; try { DamageRequestCodec.Encode(native); } catch (InvalidDataException) { rejected = true; }
         Assert(rejected, "native damage protocol still rejects non-finite damage");
 
-        var damage = new EnemyDamageState { NetworkId = 2, Frame = 91, StableKey = 123, EnemyType = 2,
+        var damage = new EnemyDamageState { Scene = "Level 1-1", NetworkId = 2, Frame = 91, StableKey = 123, EnemyType = 2,
             Rotation = Quaternion.identity, Health = 0, Dead = true, HealthBefore = 30, ImpactPayload = nativePayload };
         var replicatedHit = EnemyDamageStateCodec.Decode(EnemyDamageStateCodec.Encode(damage));
         Assert(replicatedHit.HealthBefore == 30 && Equal(replicatedHit.ImpactPayload, nativePayload),
             "authoritative damage delivers the native impact needed to replay blood, reactions and death");
 
-        var item = new ItemState { Sequence = 8, Revision = 17, ActorId = 2, OwnerId = 2, Action = ItemAction.PickUp,
+        var item = new ItemState { Sequence = 8, Revision = 17, TransitionRevision = 17, ActorId = 2, OwnerId = 2, Action = ItemAction.PickUp,
             Scene = "Level 1-1", Path = path, SourcePath = "0:World/0:InfiniteSkulls", Position = new Vector3(1, 2, 3) };
         var held = ItemStateCodec.Decode(ItemStateCodec.Encode(item));
         Assert(held.ActorId == 2 && held.OwnerId == 2 && held.SourcePath == item.SourcePath, "item pickup carries its owner and infinite-source identity");

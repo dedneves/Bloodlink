@@ -1,5 +1,4 @@
-param()
 $ErrorActionPreference = 'Stop'
-$project = Join-Path $PSScriptRoot '..\Tests\Bloodlink.ProtocolChecks.csproj'
-& dotnet run --project $project -c Release -- --sync-only
-if ($LASTEXITCODE -ne 0) { throw "Synchronization regression checks failed with exit code $LASTEXITCODE." }
+$projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+& dotnet run --project (Join-Path $projectRoot 'Tests/Bloodlink.ProtocolChecks.csproj') -c Release
+if ($LASTEXITCODE -ne 0) { throw 'Steam offline protocol checks failed.' }

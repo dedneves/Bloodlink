@@ -1,4 +1,4 @@
-using HarmonyLib;
+﻿using HarmonyLib;
 using ULTRAKILL.Bloodlink.Core;
 
 namespace ULTRAKILL.Bloodlink.Combat
@@ -18,6 +18,33 @@ namespace ULTRAKILL.Bloodlink.Combat
         }
     }
 
+    // Intercept before StatsManager.Restart stops arena music or reloads a scene
+    // without a checkpoint. A co-op recovery must never reset the other player.
+    [HarmonyPatch(typeof(OptionsManager), nameof(OptionsManager.RestartCheckpoint))]
+    internal static class CoopCheckpointButtonPatch
+    {
+        private static bool Prefix(OptionsManager __instance)
+        {
+            var plugin = BloodlinkPlugin.Instance;
+            if (plugin == null || !plugin.IsConnected || plugin.ApplyingNativePartyReset) return true;
+            __instance.UnPause();
+            plugin.RequestMenuRestart(false);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(StatsManager), nameof(StatsManager.Restart))]
+    internal static class CoopNativeRestartAuthorityPatch
+    {
+        private static bool Prefix()
+        {
+            var plugin = BloodlinkPlugin.Instance;
+            if (plugin == null || !plugin.IsConnected || plugin.ApplyingNativePartyReset) return true;
+            plugin.InterceptNativeCheckpointRespawn();
+            return false;
+        }
+    }
+
     [HarmonyPatch(typeof(CheckPoint), nameof(CheckPoint.OnRespawn))]
     internal static class CoopCheckpointRespawnPatch
     {
@@ -31,10 +58,12 @@ namespace ULTRAKILL.Bloodlink.Combat
     [HarmonyPatch(typeof(NewMovement), "GetHurt")]
     internal static class PlayerDamageAuthorityPatch
     {
-        private static bool Prefix(NewMovement __instance, int damage, bool invincible, bool ignoreInvincibility)
+        private static bool Prefix(NewMovement __instance, int damage, bool invincible, float scoreLossMultiplier, bool explosion,
+            float hardDamageMultiplier, bool ignoreInvincibility)
         {
             var plugin = BloodlinkPlugin.Instance;
-            return plugin == null || !plugin.InterceptLocalPlayerDamage(__instance, damage, invincible, ignoreInvincibility);
+            return plugin == null || !plugin.InterceptLocalPlayerDamage(__instance, damage, invincible, scoreLossMultiplier, explosion,
+                hardDamageMultiplier, ignoreInvincibility);
         }
 
         private static void Postfix(NewMovement __instance)
@@ -46,10 +75,10 @@ namespace ULTRAKILL.Bloodlink.Combat
     [HarmonyPatch(typeof(NewMovement), "GetHealth")]
     internal static class PlayerHealAuthorityPatch
     {
-        private static bool Prefix(NewMovement __instance, int health)
+        private static bool Prefix(NewMovement __instance, int health, bool silent, bool fromExplosion)
         {
             var plugin = BloodlinkPlugin.Instance;
-            return plugin == null || !plugin.InterceptLocalPlayerHeal(__instance, health);
+            return plugin == null || !plugin.InterceptLocalPlayerHeal(__instance, health, silent, fromExplosion);
         }
 
         private static void Postfix(NewMovement __instance)

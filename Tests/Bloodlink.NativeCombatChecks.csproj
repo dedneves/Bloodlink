@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><EnableDefaultCompileItems>false</EnableDefaultCompileItems><GameManagedDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\ULTRAKILL_Data\Managed</GameManagedDir><CoreDir>C:\Program Files (x86)\Steam\steamapps\common\ULTRAKILL\BepInEx\core</CoreDir></PropertyGroup>
+ <ItemGroup>
+  <Compile Include="NativeCombatChecks.cs"/><Compile Include="../Networking/NativeEnemyEffectKind.cs"/><Compile Include="../Networking/FraudAttackCodec.cs"/><Compile Include="../Networking/FraudAttackSnapshot.cs"/><Compile Include="../Networking/PlayerStatusCodec.cs"/><Compile Include="../Networking/EnemyPresentationCodec.cs"/><Compile Include="../Networking/EnemyAnimatorParameterCodec.cs"/><Compile Include="../Enemies/NativeInstantiationTargets.cs"/><Compile Include="../Enemies/NativeAttackContactPolicy.cs"/>
+  <Reference Include="UnityEngine.CoreModule"><HintPath>$(GameManagedDir)\UnityEngine.CoreModule.dll</HintPath></Reference><Reference Include="Assembly-CSharp"><HintPath>$(GameManagedDir)\Assembly-CSharp.dll</HintPath></Reference><Reference Include="0Harmony"><HintPath>$(CoreDir)\0Harmony.dll</HintPath></Reference><Reference Include="Mono.Cecil"><HintPath>$(CoreDir)\Mono.Cecil.dll</HintPath></Reference>
+ </ItemGroup>
+</Project>
